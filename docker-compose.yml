@@ -1,0 +1,19 @@
+services:
+  playlist-sync:
+    build: .
+    container_name: playlist-sync
+    privileged: true
+    ports:
+      - "8000:8000"
+    volumes:
+      - "/home/bazzite/Documents/am-downloader/AM-Lossless/Apple Music:/music:ro"
+#      - "/run/media/bazzite/disk:/sdcard/disk:rw"
+      - "/home/bazzite/Documents/sdcard/disk:/sdcard/disk:rw"
+      - "./saved_playlists:/playlists"
+    restart: unless-stopped
+    userns_mode: keep-id
+    user: "1000:1000"
+    security_opt:
+      - label=disable
+
+

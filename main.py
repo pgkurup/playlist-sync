@@ -1,0 +1,483 @@
+import os
+import json
+import glob
+import shutil
+import asyncio
+from pathlib import Path
+from typing import List
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, StreamingResponse
+from pydantic import BaseModel
+import mutagen
+import re
+
+app = FastAPI(title="SD Playlist Sync")
+
+MUSIC_DIR = "/music"
+SDCARD_BASE = "/sdcard"
+PLAYLISTS_DIR = "/playlists"
+MEDIA_EXTS = {".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".wma", ".opus"}
+
+os.makedirs(PLAYLISTS_DIR, exist_ok=True)
+
+
+class PlaylistPayload(BaseModel):
+    tracks: List[str]
+
+
+def sanitize_filename(name: str) -> str:
+    # Replace characters illegal on Windows / FAT32 / exFAT SD cards
+    cleaned = re.sub(r'[\\/*?:"<>|]', "_", name).strip().strip(".")
+    return cleaned or "Untitled"
+
+
+def extract_metadata(filepath: str, rel_path: str) -> dict:
+    meta = {
+        "path": rel_path,
+        "title": Path(filepath).stem,
+        "artist": "Unknown Artist",
+        "album": "Unknown Album",
+        "genre": "Unknown Genre",
+        "duration": 0,
+    }
+    try:
+        audio = mutagen.File(filepath, easy=True)
+        if audio:
+            if "title" in audio and audio["title"]:
+                meta["title"] = audio["title"][0]
+            if "artist" in audio and audio["artist"]:
+                meta["artist"] = audio["artist"][0]
+            if "album" in audio and audio["album"]:
+                meta["album"] = audio["album"][0]
+            if "genre" in audio and audio["genre"]:
+                meta["genre"] = audio["genre"][0]
+            if hasattr(audio, "info") and hasattr(audio.info, "length"):
+                meta["duration"] = int(audio.info.length)
+    except Exception:
+        pass
+    return meta
+
+
+
+def scan_library() -> List[dict]:
+    tracks = []
+    if not os.path.exists(MUSIC_DIR):
+        return tracks
+    for root, _, files in os.walk(MUSIC_DIR):
+        for f in files:
+            if Path(f).suffix.lower() in MEDIA_EXTS:
+                full_path = os.path.join(root, f)
+                rel_path = os.path.relpath(full_path, MUSIC_DIR)
+                tracks.append(extract_metadata(full_path, rel_path))
+    tracks.sort(key=lambda x: x["path"].lower())
+    return tracks
+
+
+def get_mounted_cards() -> List[str]:
+    if not os.path.exists(SDCARD_BASE):
+        return []
+    return sorted([
+        d for d in os.listdir(SDCARD_BASE)
+        if os.path.isdir(os.path.join(SDCARD_BASE, d))
+    ])
+
+
+def write_windows_playlists(target_dir: str, folder_name: str, filenames: List[str]) -> List[str]:
+    for old_file in glob.glob(os.path.join(target_dir, f"{folder_name}*.m3u")):
+        os.remove(old_file)
+
+    filenames = sorted(filenames, key=lambda s: s.lower())
+    total = len(filenames)
+    if total == 0:
+        return []
+
+    created = []
+    if total <= 500:
+        out_name = f"{folder_name}.m3u"
+        out_path = os.path.join(target_dir, out_name)
+        with open(out_path, "wb") as f:
+            f.write(b"#EXTM3U\r\n")
+            for name in filenames:
+                f.write(f"D:\\{folder_name}\\{name}\r\n".encode("utf-8"))
+        created.append(out_name)
+    else:
+        for i in range(0, total, 500):
+            part = (i // 500) + 1
+            chunk = filenames[i:i + 500]
+            out_name = f"{folder_name}_{part}.m3u"
+            out_path = os.path.join(target_dir, out_name)
+            with open(out_path, "wb") as f:
+                f.write(b"#EXTM3U\r\n")
+                for name in chunk:
+                    f.write(f"D:\\{folder_name}\\{name}\r\n".encode("utf-8"))
+            created.append(out_name)
+    return created
+
+
+@app.get("/", response_class=HTMLResponse)
+async def serve_ui():
+    return HTML_UI
+
+
+@app.get("/api/init")
+async def api_init():
+    playlists = [
+        Path(f).stem for f in sorted(os.listdir(PLAYLISTS_DIR))
+        if f.endswith(".json")
+    ]
+    return {
+        "tracks": await asyncio.to_thread(scan_library),
+        "playlists": playlists,
+        "cards": get_mounted_cards(),
+    }
+
+
+@app.get("/api/playlist/{name}")
+async def get_playlist(name: str):
+    path = os.path.join(PLAYLISTS_DIR, f"{name}.json")
+    if not os.path.exists(path):
+        return {"name": name, "tracks": []}
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+@app.post("/api/playlist/{name}")
+async def save_playlist(name: str, payload: PlaylistPayload):
+    safe_name = "".join(c for c in name if c.isalnum() or c in " _-").strip()
+    if not safe_name:
+        raise HTTPException(status_code=400, detail="Invalid playlist name")
+    path = os.path.join(PLAYLISTS_DIR, f"{safe_name}.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"name": safe_name, "tracks": payload.tracks}, f, indent=2)
+    return {"status": "saved", "name": safe_name}
+
+
+@app.get("/api/sync/stream")
+async def sync_stream(playlist: str, card: str, format: str = "mp3", bitrate: str = "320k"):
+    pl_path = os.path.join(PLAYLISTS_DIR, f"{playlist}.json")
+    card_root = os.path.join(SDCARD_BASE, card)
+
+    if not os.path.exists(pl_path) or not os.path.isdir(card_root):
+        raise HTTPException(status_code=404, detail="Playlist or SD card not found")
+
+    with open(pl_path, "r", encoding="utf-8") as f:
+        tracks = json.load(f).get("tracks", [])
+
+    async def event_generator():
+        dest_folder = os.path.join(card_root, playlist)
+        os.makedirs(dest_folder, exist_ok=True)
+
+        total = len(tracks)
+        synced_filenames = []
+        converted = 0
+        skipped = 0
+
+        def sse(payload: dict) -> str:
+            return f"data: {json.dumps(payload)}\n\n"
+
+        yield sse({"type": "start", "total": total, "message": f"Starting sync of {total} tracks to {card}..."})
+
+        for idx, rel_track in enumerate(tracks, start=1):
+            src_file = os.path.join(MUSIC_DIR, rel_track)
+            if not os.path.exists(src_file):
+                yield sse({"type": "progress", "current": idx, "total": total, "message": f"Missing: {rel_track}"})
+                continue
+
+            base_stem = Path(src_file).stem
+            src_ext = Path(src_file).suffix.lower()
+
+            if format == "copy":
+                out_filename = f"{base_stem}{src_ext}"
+                out_file = os.path.join(dest_folder, out_filename)
+                if os.path.exists(out_file):
+                    skipped += 1
+                    yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Skipped: {out_filename}"})
+                else:
+                    await asyncio.to_thread(shutil.copy2, src_file, out_file)
+                    converted += 1
+                    yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Copied: {out_filename}"})
+            else:
+                meta = extract_metadata(src_file, rel_track)
+                safe_title = sanitize_filename(meta["title"])
+                out_ext = ".m4a" if format == "aac" else ".mp3"
+                out_filename = f"{safe_title}{out_ext}"
+                out_file = os.path.join(dest_folder, out_filename)
+
+                if os.path.exists(out_file):
+                    skipped += 1
+                    yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Skipped: {out_filename}"})
+                else:
+                    yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Converting: {out_filename}..."})
+                    cmd = ["ffmpeg", "-y", "-i", src_file, "-map_metadata", "0", "-vn"]
+                    if format == "mp3":
+                        cmd += ["-codec:a", "libmp3lame", "-b:a", bitrate, "-id3v2_version", "3"]
+                    elif format == "aac":
+                        cmd += ["-codec:a", "aac", "-b:a", bitrate]
+                    cmd.append(out_file)
+
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL
+                    )
+                    await proc.wait()
+                    converted += 1
+
+            synced_filenames.append(out_filename)
+
+        m3us = await asyncio.to_thread(write_windows_playlists, dest_folder, playlist, synced_filenames)
+        yield sse({
+            "type": "done",
+            "message": f"Done! Converted/Copied: {converted}, Skipped: {skipped}. Created: {', '.join(m3us)}"
+        })
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+HTML_UI = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>SD Playlist Sync</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: #111; color: #eee; margin: 0; padding: 20px; }
+  .grid { display: grid; grid-template-columns: 1.2fr 1fr 340px; gap: 16px; max-width: 1400px; margin: auto; }
+  .card { background: #1c1c1e; border: 1px solid #2c2c2e; border-radius: 10px; padding: 16px; display: flex; flex-direction: column; height: 88vh; }
+  h2 { margin: 0 0 12px 0; font-size: 1.05rem; border-bottom: 1px solid #2c2c2e; padding-bottom: 8px; }
+  input, select, button { background: #2c2c2e; color: #fff; border: 1px solid #3a3a3c; padding: 8px 10px; border-radius: 6px; font-size: 0.85rem; }
+  button { background: #2563eb; border: none; cursor: pointer; font-weight: 600; }
+  button:hover { background: #1d4ed8; }
+  button:disabled { background: #3a3a3c; cursor: not-allowed; }
+  button.sec { background: #3a3a3c; }
+  button.sec:hover { background: #48484a; }
+  button.ok { background: #059669; }
+  .row { display: flex; gap: 8px; margin-bottom: 10px; }
+  .list { flex: 1; overflow-y: auto; border: 1px solid #2c2c2e; border-radius: 6px; background: #141416; }
+  .item { padding: 8px 10px; border-bottom: 1px solid #242426; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .item:hover { background: #222225; }
+  .meta { min-width: 0; }
+  .title { font-size: 0.85rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { font-size: 0.75rem; color: #9ca3af; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar-wrap { width: 100%; height: 8px; background: #2c2c2e; border-radius: 4px; overflow: hidden; margin: 10px 0; }
+  .bar { height: 100%; width: 0%; background: #2563eb; transition: width 0.2s; }
+  .log { flex: 1; background: #09090b; border: 1px solid #2c2c2e; border-radius: 6px; padding: 10px; font-family: monospace; font-size: 0.78rem; overflow-y: auto; white-space: pre-wrap; color: #d1d5db; }
+</style>
+</head>
+<body>
+<div class="grid">
+  <div class="card">
+    <h2 id="libHeader">1. Music Library</h2>
+    <div class="row">
+      <input id="search" placeholder="Search title, artist, path..." style="flex:1" oninput="renderLibrary()">
+      <button class="sec" onclick="addFiltered()">+ Add Filtered</button>
+    </div>
+    <div class="list" id="libList"></div>
+  </div>
+
+  <div class="card">
+    <h2 id="plHeader">2. Playlist Builder (0)</h2>
+    <div class="row">
+      <select id="plSelect" style="flex:1" onchange="loadPlaylist()"></select>
+      <button class="sec" onclick="newPlaylist()">New</button>
+      <button class="ok" onclick="savePlaylist()">Save</button>
+    </div>
+    <div class="list" id="plList"></div>
+  </div>
+
+  <div class="card">
+    <h2>3. SD Card & FFmpeg</h2>
+    <label class="sub">Target SD Card</label>
+    <div class="row" style="margin-top:4px;">
+      <select id="cardSelect" style="flex:1"></select>
+      <button class="sec" onclick="init()">↻</button>
+    </div>
+
+    <label class="sub">Conversion Settings</label>
+    <div class="row" style="margin-top:4px;">
+      <select id="fmtSelect" style="flex:1">
+        <option value="mp3">MP3 (LAME)</option>
+        <option value="aac">AAC (.m4a)</option>
+        <option value="copy">Direct Copy</option>
+      </select>
+      <select id="bitSelect">
+        <option value="320k">320k</option>
+        <option value="256k">256k</option>
+        <option value="192k">192k</option>
+      </select>
+    </div>
+
+    <button id="syncBtn" onclick="startSync()" style="padding:10px; margin-top:4px;">Sync & Build Windows .m3u</button>
+    <div class="bar-wrap"><div class="bar" id="progBar"></div></div>
+    <div class="log" id="logBox">Ready.</div>
+  </div>
+</div>
+
+<script>
+let library = [];
+let currentTracks = [];
+
+function fmtTime(s) {
+  if (!s) return "--:--";
+  return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+}
+
+function log(msg) {
+  const box = document.getElementById("logBox");
+  box.textContent += "\\n" + msg;
+  box.scrollTop = box.scrollHeight;
+}
+
+async function init() {
+  const res = await fetch("/api/init");
+  const data = await res.json();
+  library = data.tracks;
+  document.getElementById("libHeader").textContent = `1. Music Library (${library.length})`;
+
+  const plSel = document.getElementById("plSelect");
+  const prev = plSel.value;
+  plSel.innerHTML = data.playlists.map(p => `<option value="${p}">${p}</option>`).join("");
+  if (prev && data.playlists.includes(prev)) plSel.value = prev;
+
+  const cardSel = document.getElementById("cardSelect");
+  cardSel.innerHTML = data.cards.length
+    ? data.cards.map(c => `<option value="${c}">${c}</option>`).join("")
+    : `<option value="">No SD card mounted</option>`;
+
+  renderLibrary();
+  if (plSel.value) loadPlaylist();
+}
+
+function renderLibrary() {
+  const q = document.getElementById("search").value.toLowerCase();
+  const filtered = library.filter(t =>
+    t.path.toLowerCase().includes(q) ||
+    t.artist.toLowerCase().includes(q) ||
+    t.title.toLowerCase().includes(q) ||
+    t.genre.toLowerCase().includes(q)
+  );
+  document.getElementById("libList").innerHTML = filtered.slice(0, 300).map(t => `
+    <div class="item">
+      <div class="meta">
+        <div class="title">${t.title}</div>
+        <div class="sub">${t.artist}•${t.album}•${t.genre}•(${fmtTime(t.duration)})</div>
+      </div>
+      <button onclick='addTrack(${JSON.stringify(t.path)})'>+</button>
+    </div>
+  `).join("");
+}
+
+function addTrack(path) {
+  if (!currentTracks.includes(path)) {
+    currentTracks.push(path);
+    currentTracks.sort((a, b) => a.localeCompare(b));
+    renderPlaylist();
+  }
+}
+
+function addFiltered() {
+  const q = document.getElementById("search").value.toLowerCase();
+  const filtered = library.filter(t =>
+    t.path.toLowerCase().includes(q) ||
+    t.artist.toLowerCase().includes(q) ||
+    t.title.toLowerCase().includes(q) ||
+    t.genre.toLowerCase().includes(q)
+  ).map(t => t.path);
+  currentTracks = Array.from(new Set([...currentTracks, ...filtered])).sort((a, b) => a.localeCompare(b));
+  renderPlaylist();
+}
+
+function removeTrack(idx) {
+  currentTracks.splice(idx, 1);
+  renderPlaylist();
+}
+
+function renderPlaylist() {
+  document.getElementById("plHeader").textContent = `2. Playlist Builder (${currentTracks.length})`;
+  document.getElementById("plList").innerHTML = currentTracks.map((p, i) => `
+    <div class="item">
+      <div class="title" style="font-size:0.8rem">${p}</div>
+      <button class="sec" onclick="removeTrack(${i})">✕</button>
+    </div>
+  `).join("");
+}
+
+async function newPlaylist() {
+  const name = prompt("Enter playlist name (e.g., massive playlist):");
+  if (!name) return;
+  await fetch(`/api/playlist/${encodeURIComponent(name)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tracks: [] })
+  });
+  await init();
+  document.getElementById("plSelect").value = name;
+  currentTracks = [];
+  renderPlaylist();
+}
+
+async function loadPlaylist() {
+  const name = document.getElementById("plSelect").value;
+  if (!name) return;
+  const res = await fetch(`/api/playlist/${encodeURIComponent(name)}`);
+  const data = await res.json();
+  currentTracks = data.tracks || [];
+  renderPlaylist();
+}
+
+async function savePlaylist() {
+  const name = document.getElementById("plSelect").value;
+  if (!name) return alert("Create a playlist first!");
+  await fetch(`/api/playlist/${encodeURIComponent(name)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tracks: currentTracks })
+  });
+  log(`Saved "${name}" (${currentTracks.length} tracks).`);
+}
+
+async function startSync() {
+  const playlist = document.getElementById("plSelect").value;
+  const card = document.getElementById("cardSelect").value;
+  const format = document.getElementById("fmtSelect").value;
+  const bitrate = document.getElementById("bitSelect").value;
+
+  if (!playlist || !card) return alert("Select both a playlist and an SD card.");
+  await savePlaylist();
+
+  const btn = document.getElementById("syncBtn");
+  const bar = document.getElementById("progBar");
+  btn.disabled = true;
+  bar.style.width = "0%";
+  document.getElementById("logBox").textContent = "Connecting to SSE stream...";
+
+  const params = new URLSearchParams({ playlist, card, format, bitrate });
+  const es = new EventSource(`/api/sync/stream?${params.toString()}`);
+
+  es.onmessage = (e) => {
+    const data = JSON.parse(e.data);
+    if (data.type === "start") {
+      log(data.message);
+    } else if (data.type === "progress") {
+      const pct = data.total ? Math.round((data.current / data.total) * 100) : 0;
+      bar.style.width = pct + "%";
+      log(data.message);
+    } else if (data.type === "done") {
+      bar.style.width = "100%";
+      log("✅ " + data.message);
+      btn.disabled = false;
+      es.close();
+    }
+  };
+
+  es.onerror = () => {
+    log("❌ SSE connection closed.");
+    btn.disabled = false;
+    es.close();
+  };
+}
+
+init();
+</script>
+</body>
+</html>"""
