@@ -81,8 +81,15 @@ def get_mounted_cards() -> List[str]:
     ])
 
 
-def write_windows_playlists(target_dir: str, folder_name: str, filenames: List[str], split_playlists: bool = True) -> List[str]:
-    for old_file in glob.glob(os.path.join(target_dir, f"{folder_name}*.m3u")):
+def write_windows_playlists(
+    m3u_dir: str,
+    playlist_name: str,
+    music_folder_name: str,
+    filenames: List[str],
+    split_playlists: bool = True,
+    relative_paths: bool = False
+) -> List[str]:
+    for old_file in glob.glob(os.path.join(m3u_dir, f"{playlist_name}*.m3u")):
         os.remove(old_file)
 
     filenames = sorted(filenames, key=lambda s: s.lower())
@@ -90,27 +97,34 @@ def write_windows_playlists(target_dir: str, folder_name: str, filenames: List[s
     if total == 0:
         return []
 
+    def format_entry(name: str) -> bytes:
+        if relative_paths:
+            return f"../{music_folder_name}/{name}\r\n".encode("utf-8")
+        return f"D:\\{music_folder_name}\\{name}\r\n".encode("utf-8")
+
     created = []
     if not split_playlists or total <= 500:
-        out_name = f"{folder_name}.m3u"
-        out_path = os.path.join(target_dir, out_name)
+        out_name = f"{playlist_name}.m3u"
+        out_path = os.path.join(m3u_dir, out_name)
         with open(out_path, "wb") as f:
             f.write(b"#EXTM3U\r\n")
             for name in filenames:
-                f.write(f"D:\\{folder_name}\\{name}\r\n".encode("utf-8"))
+                f.write(format_entry(name))
         created.append(out_name)
     else:
         for i in range(0, total, 500):
             part = (i // 500) + 1
             chunk = filenames[i:i + 500]
-            out_name = f"{folder_name}_{part}.m3u"
-            out_path = os.path.join(target_dir, out_name)
+            out_name = f"{playlist_name}_{part}.m3u"
+            out_path = os.path.join(m3u_dir, out_name)
             with open(out_path, "wb") as f:
                 f.write(b"#EXTM3U\r\n")
                 for name in chunk:
-                    f.write(f"D:\\{folder_name}\\{name}\r\n".encode("utf-8"))
+                    f.write(format_entry(name))
             created.append(out_name)
     return created
+
+
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -152,7 +166,17 @@ async def save_playlist(name: str, payload: PlaylistPayload):
 
 
 @app.get("/api/sync/stream")
-async def sync_stream(playlist: str, card: str, format: str = "aac", bitrate: str = "320k",sample_rate: str = "44100", prune: bool = False,split_playlists: bool = True):
+async def sync_stream(
+    playlist: str,
+    card: str,
+    format: str = "aac",
+    bitrate: str = "320k",
+    sample_rate: str = "44100",
+    prune: bool = False,
+    split_playlists: bool = True,
+    shared_music: bool = False,
+    relative_paths: bool = False
+):
     pl_path = os.path.join(PLAYLISTS_DIR, f"{playlist}.json")
     card_root = os.path.join(SDCARD_BASE, card)
 
@@ -163,8 +187,18 @@ async def sync_stream(playlist: str, card: str, format: str = "aac", bitrate: st
         tracks = json.load(f).get("tracks", [])
 
     async def event_generator():
-        dest_folder = os.path.join(card_root, playlist)
+        if shared_music:
+            music_folder_name = "music"
+            dest_folder = os.path.join(card_root, "music")
+            m3u_folder = os.path.join(card_root, "playlist")
+        else:
+            music_folder_name = playlist
+            dest_folder = os.path.join(card_root, playlist)
+            m3u_folder = dest_folder
+
         os.makedirs(dest_folder, exist_ok=True)
+        os.makedirs(m3u_folder, exist_ok=True)
+
 
         total = len(tracks)
         synced_filenames = []
@@ -257,11 +291,20 @@ async def sync_stream(playlist: str, card: str, format: str = "aac", bitrate: st
                     pruned += 1
                     yield sse({"type": "progress", "current": total, "total": total, "message": f"Pruned orphan: {existing}"})
 
-        m3us = await asyncio.to_thread(write_windows_playlists, dest_folder, playlist, synced_filenames, split_playlists)
+        m3us = await asyncio.to_thread(
+            write_windows_playlists,
+            m3u_folder,
+            playlist,
+            music_folder_name,
+            synced_filenames,
+            split_playlists,
+            relative_paths
+        )
         yield sse({
             "type": "done",
             "message": f"Done! Converted/Copied: {converted}, Skipped: {skipped}, Pruned: {pruned}. Created: {', '.join(m3us)}"
         })
+
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
@@ -372,10 +415,19 @@ HTML_UI = """<!DOCTYPE html>
       <input type="checkbox" id="pruneCheck"  style="width:auto; margin:0;">
        Remove files from SD folder not in playlist
     </label>
-        <label class="row" style="align-items:center; cursor:pointer; font-size:0.82rem; color:#d1d5db;">
+    <label class="row" style="align-items:center; cursor:pointer; font-size:0.82rem; color:#d1d5db;">
       <input type="checkbox" id="splitCheck" checked style="width:auto; margin:0;">
       Split .m3u playlists over 500 tracks (_1, _2, ...)
     </label>
+    <label class="row" style="align-items:center; cursor:pointer; font-size:0.82rem; color:#d1d5db;"> 
+      <input type="checkbox" id="sharedMusicCheck" style="width:auto; margin:0;">
+      Put all songs in shared "music" folder & playlists in "playlist" folder
+    </label>
+    <label class="row" style="align-items:center; cursor:pointer; font-size:0.82rem; color:#d1d5db;">
+      <input type="checkbox" id="relPathCheck" style="width:auto; margin:0;">
+      Use relative paths in .m3u (..\music\filename)
+    </label>
+
 
 
     <button id="syncBtn" onclick="startSync()" style="padding:10px; margin-top:4px;">Sync & Build Windows .m3u</button>
@@ -573,7 +625,11 @@ async function startSync() {
   const sample_rate = document.getElementById("rateSelect").value;
   const prune = document.getElementById("pruneCheck").checked;
   const split_playlists = document.getElementById("splitCheck").checked;
-  const params = new URLSearchParams({ playlist, card, format, bitrate, sample_rate, prune, split_playlists });
+  const shared_music = document.getElementById("sharedMusicCheck").checked;
+  const relative_paths = document.getElementById("relPathCheck").checked;
+  const params = new URLSearchParams({
+  playlist, card, format, bitrate, sample_rate, prune, split_playlists, shared_music, relative_paths
+  });
 
   const es = new EventSource(`/api/sync/stream?${params.toString()}`);
 
