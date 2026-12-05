@@ -315,7 +315,8 @@ HTML_UI = """<!DOCTYPE html>
   <div class="card active" id="tab0">
     <h2 id="libHeader">1. Music Library</h2>
     <div class="row">
-      <input id="search" placeholder="Search title, artist, genre, path..." style="flex:1" oninput="renderLibrary()">
+      <input id="search" list="searchHistory" placeholder="Search title, artist, genre, path..." style="flex:1" oninput="renderLibrary()" onkeydown="if(event.key==='Enter') saveSearchTerm()">
+      <datalist id="searchHistory"></datalist>
       <button class="sec" onclick="addFiltered()">+ Add Filtered</button>
     </div>
     <div class="list" id="libList"></div>
@@ -407,6 +408,26 @@ function updateCounters() {
   document.getElementById("syncSummary").textContent = `Ready to sync "${plName}" (${count} tracks)`;
 }
 
+const SEARCH_HISTORY_KEY = "sd_sync_search_history";
+
+function loadSearchHistory() {
+  const saved = JSON.parse(localStorage.getItem(SEARCH_HISTORY_KEY) || "[]");
+  document.getElementById("searchHistory").innerHTML = saved
+    .map(term => `<option value="${term.replace(/"/g, "&quot;")}">`)
+    .join("");
+}
+
+function saveSearchTerm() {
+  const term = document.getElementById("search").value.trim();
+  if (!term) return;
+  let saved = JSON.parse(localStorage.getItem(SEARCH_HISTORY_KEY) || "[]");
+  // Remove duplicate (case-insensitive) and move latest term to the top (max 30 items)
+  saved = [term, ...saved.filter(s => s.toLowerCase() !== term.toLowerCase())].slice(0, 30);
+  localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(saved));
+  loadSearchHistory();
+}
+
+
 function fmtTime(s) {
   if (!s) return "--:--";
   return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
@@ -419,6 +440,7 @@ function log(msg) {
 }
 
 async function init() {
+  loadSearchHistory();
   const res = await fetch("/api/init");
   const data = await res.json();
   library = data.tracks;
@@ -467,6 +489,7 @@ function addTrack(path) {
 }
 
 function addFiltered() {
+  saveSearchTerm();
   const q = document.getElementById("search").value.toLowerCase();
   const filtered = library.filter(t =>
     t.path.toLowerCase().includes(q) ||
