@@ -152,7 +152,7 @@ async def save_playlist(name: str, payload: PlaylistPayload):
 
 
 @app.get("/api/sync/stream")
-async def sync_stream(playlist: str, card: str, format: str = "aac", bitrate: str = "320k",sample_rate: str = "44100",):
+async def sync_stream(playlist: str, card: str, format: str = "aac", bitrate: str = "320k",sample_rate: str = "44100", prune: bool = False):
     pl_path = os.path.join(PLAYLISTS_DIR, f"{playlist}.json")
     card_root = os.path.join(SDCARD_BASE, card)
 
@@ -243,6 +243,19 @@ async def sync_stream(playlist: str, card: str, format: str = "aac", bitrate: st
 
 
             synced_filenames.append(out_filename)
+        pruned = 0
+        if prune:
+            keep_set = set(synced_filenames)
+            for existing in os.listdir(dest_folder):
+                existing_path = os.path.join(dest_folder, existing)
+                if not os.path.isfile(existing_path):
+                    continue
+                if existing.startswith(".tmp_") or (
+                    Path(existing).suffix.lower() in MEDIA_EXTS and existing not in keep_set
+                ):
+                    await asyncio.to_thread(os.remove, existing_path)
+                    pruned += 1
+                    yield sse({"type": "progress", "current": total, "total": total, "message": f"Pruned orphan: {existing}"})
 
         m3us = await asyncio.to_thread(write_windows_playlists, dest_folder, playlist, synced_filenames)
         yield sse({
@@ -354,6 +367,11 @@ HTML_UI = """<!DOCTYPE html>
         <option value="32000">32000 Hz</option>
       </select>
     </div>
+    <label class="row" style="align-items:center; cursor:pointer; font-size:0.82rem; color:#d1d5db; margin-top:4px;">
+      <input type="checkbox" id="pruneCheck"  style="width:auto; margin:0;">
+       Remove files from SD folder not in playlist
+    </label>
+
 
     <button id="syncBtn" onclick="startSync()" style="padding:10px; margin-top:4px;">Sync & Build Windows .m3u</button>
     <div class="bar-wrap"><div class="bar" id="progBar"></div></div>
@@ -526,7 +544,9 @@ async function startSync() {
   document.getElementById("logBox").textContent = "Connecting to SSE stream...";
 
   const sample_rate = document.getElementById("rateSelect").value;
-  const params = new URLSearchParams({ playlist, card, format, bitrate, sample_rate });
+  const prune = document.getElementById("pruneCheck").checked;
+  const params = new URLSearchParams({ playlist, card, format, bitrate, sample_rate, prune });
+
   const es = new EventSource(`/api/sync/stream?${params.toString()}`);
 
   es.onmessage = (e) => {
