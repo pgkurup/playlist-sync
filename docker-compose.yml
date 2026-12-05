@@ -7,7 +7,8 @@ services:
       - "8000:8000"
     volumes:
       - "/home/bazzite/Documents/am-downloader/AM-Lossless/Apple Music:/music:ro"
-      - "/run/media/bazzite/disk:/sdcard/disk:rw"
+      - "${SD_MOUNT_PATH}:/sdcard/${DEV_NAME}:rw"
+#      - "/run/media/bazzite/disk:/sdcard/disk:rw"
 #      - "/home/bazzite/Documents/sdcard/disk:/sdcard/disk:rw"
       - "./saved_playlists:/playlists"
     restart: unless-stopped
