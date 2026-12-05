@@ -81,7 +81,7 @@ def get_mounted_cards() -> List[str]:
     ])
 
 
-def write_windows_playlists(target_dir: str, folder_name: str, filenames: List[str]) -> List[str]:
+def write_windows_playlists(target_dir: str, folder_name: str, filenames: List[str], split_playlists: bool = True) -> List[str]:
     for old_file in glob.glob(os.path.join(target_dir, f"{folder_name}*.m3u")):
         os.remove(old_file)
 
@@ -91,7 +91,7 @@ def write_windows_playlists(target_dir: str, folder_name: str, filenames: List[s
         return []
 
     created = []
-    if total <= 500:
+    if not split_playlists or total <= 500:
         out_name = f"{folder_name}.m3u"
         out_path = os.path.join(target_dir, out_name)
         with open(out_path, "wb") as f:
@@ -152,7 +152,7 @@ async def save_playlist(name: str, payload: PlaylistPayload):
 
 
 @app.get("/api/sync/stream")
-async def sync_stream(playlist: str, card: str, format: str = "aac", bitrate: str = "320k",sample_rate: str = "44100", prune: bool = False):
+async def sync_stream(playlist: str, card: str, format: str = "aac", bitrate: str = "320k",sample_rate: str = "44100", prune: bool = False,split_playlists: bool = True):
     pl_path = os.path.join(PLAYLISTS_DIR, f"{playlist}.json")
     card_root = os.path.join(SDCARD_BASE, card)
 
@@ -257,7 +257,7 @@ async def sync_stream(playlist: str, card: str, format: str = "aac", bitrate: st
                     pruned += 1
                     yield sse({"type": "progress", "current": total, "total": total, "message": f"Pruned orphan: {existing}"})
 
-        m3us = await asyncio.to_thread(write_windows_playlists, dest_folder, playlist, synced_filenames)
+        m3us = await asyncio.to_thread(write_windows_playlists, dest_folder, playlist, synced_filenames, split_playlists)
         yield sse({
             "type": "done",
             "message": f"Done! Converted/Copied: {converted}, Skipped: {skipped}, Pruned: {pruned}. Created: {', '.join(m3us)}"
@@ -371,6 +371,10 @@ HTML_UI = """<!DOCTYPE html>
     <label class="row" style="align-items:center; cursor:pointer; font-size:0.82rem; color:#d1d5db; margin-top:4px;">
       <input type="checkbox" id="pruneCheck"  style="width:auto; margin:0;">
        Remove files from SD folder not in playlist
+    </label>
+        <label class="row" style="align-items:center; cursor:pointer; font-size:0.82rem; color:#d1d5db;">
+      <input type="checkbox" id="splitCheck" checked style="width:auto; margin:0;">
+      Split .m3u playlists over 500 tracks (_1, _2, ...)
     </label>
 
 
@@ -568,7 +572,8 @@ async function startSync() {
 
   const sample_rate = document.getElementById("rateSelect").value;
   const prune = document.getElementById("pruneCheck").checked;
-  const params = new URLSearchParams({ playlist, card, format, bitrate, sample_rate, prune });
+  const split_playlists = document.getElementById("splitCheck").checked;
+  const params = new URLSearchParams({ playlist, card, format, bitrate, sample_rate, prune, split_playlists });
 
   const es = new EventSource(`/api/sync/stream?${params.toString()}`);
 
