@@ -58,7 +58,6 @@ def extract_metadata(filepath: str, rel_path: str) -> dict:
     return meta
 
 
-
 def scan_library() -> List[dict]:
     tracks = []
     if not os.path.exists(MUSIC_DIR):
@@ -116,7 +115,7 @@ def write_windows_playlists(target_dir: str, folder_name: str, filenames: List[s
 
 @app.get("/", response_class=HTMLResponse)
 async def serve_ui():
-    return HTML_UI
+    return HTMLResponse(content=HTML_UI, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/init")
@@ -242,40 +241,58 @@ HTML_UI = """<!DOCTYPE html>
 <style>
   * { box-sizing: border-box; }
   body { font-family: system-ui, -apple-system, sans-serif; background: #111; color: #eee; margin: 0; padding: 20px; }
-  .grid { display: grid; grid-template-columns: 1.2fr 1fr 340px; gap: 16px; max-width: 1400px; margin: auto; }
-  .card { background: #1c1c1e; border: 1px solid #2c2c2e; border-radius: 10px; padding: 16px; display: flex; flex-direction: column; height: 88vh; }
-  h2 { margin: 0 0 12px 0; font-size: 1.05rem; border-bottom: 1px solid #2c2c2e; padding-bottom: 8px; }
-  input, select, button { background: #2c2c2e; color: #fff; border: 1px solid #3a3a3c; padding: 8px 10px; border-radius: 6px; font-size: 0.85rem; }
+  .wrap { max-width: 900px; margin: auto; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+  .tab-btn { flex: 1; background: #1c1c1e; color: #9ca3af; border: 1px solid #2c2c2e; padding: 12px; border-radius: 8px; font-size: 0.9rem; font-weight: 600; cursor: pointer; text-align: center; transition: all 0.15s; }
+  .tab-btn:hover { background: #262629; color: #fff; }
+  .tab-btn.active { background: #2563eb; color: #fff; border-color: #2563eb; }
+  .card { background: #1c1c1e; border: 1px solid #2c2c2e; border-radius: 10px; padding: 20px; display: none; flex-direction: column; height: 80vh; }
+  .card.active { display: flex; }
+  h2 { margin: 0 0 12px 0; font-size: 1.1rem; border-bottom: 1px solid #2c2c2e; padding-bottom: 8px; }
+  input, select, button { background: #2c2c2e; color: #fff; border: 1px solid #3a3a3c; padding: 8px 12px; border-radius: 6px; font-size: 0.85rem; }
   button { background: #2563eb; border: none; cursor: pointer; font-weight: 600; }
   button:hover { background: #1d4ed8; }
   button:disabled { background: #3a3a3c; cursor: not-allowed; }
   button.sec { background: #3a3a3c; }
   button.sec:hover { background: #48484a; }
   button.ok { background: #059669; }
-  .row { display: flex; gap: 8px; margin-bottom: 10px; }
+  button.ok:hover { background: #047857; }
+  .row { display: flex; gap: 8px; margin-bottom: 12px; }
   .list { flex: 1; overflow-y: auto; border: 1px solid #2c2c2e; border-radius: 6px; background: #141416; }
-  .item { padding: 8px 10px; border-bottom: 1px solid #242426; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .item { padding: 8px 12px; border-bottom: 1px solid #242426; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .item:hover { background: #222225; }
   .meta { min-width: 0; }
   .title { font-size: 0.85rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .sub { font-size: 0.75rem; color: #9ca3af; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .bar-wrap { width: 100%; height: 8px; background: #2c2c2e; border-radius: 4px; overflow: hidden; margin: 10px 0; }
+  .bar-wrap { width: 100%; height: 8px; background: #2c2c2e; border-radius: 4px; overflow: hidden; margin: 12px 0; }
   .bar { height: 100%; width: 0%; background: #2563eb; transition: width 0.2s; }
   .log { flex: 1; background: #09090b; border: 1px solid #2c2c2e; border-radius: 6px; padding: 10px; font-family: monospace; font-size: 0.78rem; overflow-y: auto; white-space: pre-wrap; color: #d1d5db; }
+  .nav-footer { display: flex; justify-content: space-between; align-items: center; margin-top: 14px; padding-top: 12px; border-top: 1px solid #2c2c2e; }
+  .status-pill { font-size: 0.8rem; color: #9ca3af; }
 </style>
 </head>
 <body>
-<div class="grid">
-  <div class="card">
+<div class="wrap">
+  <div class="tabs">
+    <button class="tab-btn active" id="tabBtn0" onclick="switchTab(0)">1. Music Library</button>
+    <button class="tab-btn" id="tabBtn1" onclick="switchTab(1)">2. Playlist Builder (0)</button>
+    <button class="tab-btn" id="tabBtn2" onclick="switchTab(2)">3. SD Card & FFmpeg</button>
+  </div>
+
+  <div class="card active" id="tab0">
     <h2 id="libHeader">1. Music Library</h2>
     <div class="row">
-      <input id="search" placeholder="Search title, artist, path..." style="flex:1" oninput="renderLibrary()">
+      <input id="search" placeholder="Search title, artist, genre, path..." style="flex:1" oninput="renderLibrary()">
       <button class="sec" onclick="addFiltered()">+ Add Filtered</button>
     </div>
     <div class="list" id="libList"></div>
+    <div class="nav-footer">
+      <span class="status-pill" id="libStatus">0 tracks in current playlist</span>
+      <button onclick="switchTab(1)">Continue to Playlist Builder →</button>
+    </div>
   </div>
 
-  <div class="card">
+  <div class="card" id="tab1">
     <h2 id="plHeader">2. Playlist Builder (0)</h2>
     <div class="row">
       <select id="plSelect" style="flex:1" onchange="loadPlaylist()"></select>
@@ -283,10 +300,16 @@ HTML_UI = """<!DOCTYPE html>
       <button class="ok" onclick="savePlaylist()">Save</button>
     </div>
     <div class="list" id="plList"></div>
+    <div class="nav-footer">
+      <button class="sec" onclick="switchTab(0)">← Back to Library</button>
+      <button onclick="switchTab(2)">Continue to SD Sync →</button>
+    </div>
   </div>
 
-  <div class="card">
+  <div class="card" id="tab2">
     <h2>3. SD Card & FFmpeg</h2>
+    <div class="sub" id="syncSummary" style="margin-bottom:12px; color:#d1d5db;">Active Playlist: None (0 tracks)</div>
+
     <label class="sub">Target SD Card</label>
     <div class="row" style="margin-top:4px;">
       <select id="cardSelect" style="flex:1"></select>
@@ -310,12 +333,36 @@ HTML_UI = """<!DOCTYPE html>
     <button id="syncBtn" onclick="startSync()" style="padding:10px; margin-top:4px;">Sync & Build Windows .m3u</button>
     <div class="bar-wrap"><div class="bar" id="progBar"></div></div>
     <div class="log" id="logBox">Ready.</div>
+
+    <div class="nav-footer">
+      <button class="sec" onclick="switchTab(1)">← Back to Playlist</button>
+      <span class="status-pill">Step 3 of 3</span>
+    </div>
   </div>
 </div>
 
 <script>
 let library = [];
 let currentTracks = [];
+let activeTab = 0;
+
+function switchTab(idx) {
+  activeTab = idx;
+  for (let i = 0; i < 3; i++) {
+    document.getElementById(`tab${i}`).classList.toggle("active", i === idx);
+    document.getElementById(`tabBtn${i}`).classList.toggle("active", i === idx);
+  }
+  updateCounters();
+}
+
+function updateCounters() {
+  const count = currentTracks.length;
+  const plName = document.getElementById("plSelect").value || "Unsaved";
+  document.getElementById("plHeader").textContent = `2. Playlist Builder (${count})`;
+  document.getElementById("tabBtn1").textContent = `2. Playlist Builder (${count})`;
+  document.getElementById("libStatus").textContent = `${count} track(s) in "${plName}"`;
+  document.getElementById("syncSummary").textContent = `Ready to sync "${plName}" (${count} tracks)`;
+}
 
 function fmtTime(s) {
   if (!s) return "--:--";
@@ -345,7 +392,8 @@ async function init() {
     : `<option value="">No SD card mounted</option>`;
 
   renderLibrary();
-  if (plSel.value) loadPlaylist();
+  if (plSel.value) await loadPlaylist();
+  updateCounters();
 }
 
 function renderLibrary() {
@@ -360,7 +408,7 @@ function renderLibrary() {
     <div class="item">
       <div class="meta">
         <div class="title">${t.title}</div>
-        <div class="sub">${t.artist}•${t.album}•${t.genre}•(${fmtTime(t.duration)})</div>
+        <div class="sub">${t.artist} • ${t.album} • ${t.genre} (${fmtTime(t.duration)})</div>
       </div>
       <button onclick='addTrack(${JSON.stringify(t.path)})'>+</button>
     </div>
@@ -393,7 +441,7 @@ function removeTrack(idx) {
 }
 
 function renderPlaylist() {
-  document.getElementById("plHeader").textContent = `2. Playlist Builder (${currentTracks.length})`;
+  updateCounters();
   document.getElementById("plList").innerHTML = currentTracks.map((p, i) => `
     <div class="item">
       <div class="title" style="font-size:0.8rem">${p}</div>
@@ -433,6 +481,7 @@ async function savePlaylist() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ tracks: currentTracks })
   });
+  updateCounters();
   log(`Saved "${name}" (${currentTracks.length} tracks).`);
 }
 
