@@ -152,7 +152,7 @@ async def save_playlist(name: str, payload: PlaylistPayload):
 
 
 @app.get("/api/sync/stream")
-async def sync_stream(playlist: str, card: str, format: str = "mp3", bitrate: str = "320k"):
+async def sync_stream(playlist: str, card: str, format: str = "aac", bitrate: str = "320k",sample_rate: str = "44100",):
     pl_path = os.path.join(PLAYLISTS_DIR, f"{playlist}.json")
     card_root = os.path.join(SDCARD_BASE, card)
 
@@ -201,26 +201,46 @@ async def sync_stream(playlist: str, card: str, format: str = "mp3", bitrate: st
                 out_ext = ".m4a" if format == "aac" else ".mp3"
                 out_filename = f"{safe_title}{out_ext}"
                 out_file = os.path.join(dest_folder, out_filename)
+                temp_file = os.path.join(dest_folder, f".tmp_{safe_title}{out_ext}")
 
                 if os.path.exists(out_file):
                     skipped += 1
                     yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Skipped: {out_filename}"})
                 else:
                     yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Converting: {out_filename}..."})
-                    cmd = ["ffmpeg", "-y", "-i", src_file, "-map_metadata", "0", "-vn"]
-                    if format == "mp3":
-                        cmd += ["-codec:a", "libmp3lame", "-b:a", bitrate, "-id3v2_version", "3"]
-                    elif format == "aac":
-                        cmd += ["-codec:a", "aac", "-b:a", bitrate]
-                    cmd.append(out_file)
+                    cmd = [
+                        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                        "-i", src_file, "-vn", "-map_metadata", "-1",
+                    ]
+                    if format == "aac":
+                        cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-ar", sample_rate, "-b:a", bitrate, "-movflags", "+faststart"]
+                    else:
+                        cmd += ["-c:a", "libmp3lame", "-ar", sample_rate, "-b:a", bitrate, "-id3v2_version", "3"]
+
+                    cmd += [
+                        "-metadata", f"title={meta['title']}",
+                        "-metadata", f"artist={meta['artist']}",
+                        "-metadata", f"album={meta['album']}",
+                        "-metadata", f"genre={meta['genre']}",
+                        temp_file,
+                    ]
 
                     proc = await asyncio.create_subprocess_exec(
                         *cmd,
                         stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL
+                        stderr=asyncio.subprocess.PIPE
                     )
-                    await proc.wait()
-                    converted += 1
+                    _, stderr = await proc.communicate()
+                    if proc.returncode == 0 and os.path.exists(temp_file):
+                        os.replace(temp_file, out_file)
+                        converted += 1
+                    else:
+                        if os.path.exists(temp_file):
+                            os.remove(temp_file)
+                        err_msg = stderr.decode().strip() or "Unknown FFmpeg error"
+                        yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Failed: {out_filename} ({err_msg})"})
+                        continue
+
 
             synced_filenames.append(out_filename)
 
@@ -320,13 +340,18 @@ HTML_UI = """<!DOCTYPE html>
     <div class="row" style="margin-top:4px;">
       <select id="fmtSelect" style="flex:1">
         <option value="mp3">MP3 (LAME)</option>
-        <option value="aac">AAC (.m4a)</option>
+        <option value="aac" selected>AAC (.m4a)</option>
         <option value="copy">Direct Copy</option>
       </select>
       <select id="bitSelect">
         <option value="320k">320k</option>
-        <option value="256k">256k</option>
+        <option value="256k" selected>256k</option>
         <option value="192k">192k</option>
+      </select>
+        <select id="rateSelect">
+        <option value="44100" selected>44100 Hz</option>
+        <option value="48000">48000 Hz</option>
+        <option value="32000">32000 Hz</option>
       </select>
     </div>
 
@@ -500,7 +525,8 @@ async function startSync() {
   bar.style.width = "0%";
   document.getElementById("logBox").textContent = "Connecting to SSE stream...";
 
-  const params = new URLSearchParams({ playlist, card, format, bitrate });
+  const sample_rate = document.getElementById("rateSelect").value;
+  const params = new URLSearchParams({ playlist, card, format, bitrate, sample_rate });
   const es = new EventSource(`/api/sync/stream?${params.toString()}`);
 
   es.onmessage = (e) => {
