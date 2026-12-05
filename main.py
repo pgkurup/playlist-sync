@@ -260,7 +260,7 @@ async def sync_stream(playlist: str, card: str, format: str = "aac", bitrate: st
         m3us = await asyncio.to_thread(write_windows_playlists, dest_folder, playlist, synced_filenames)
         yield sse({
             "type": "done",
-            "message": f"Done! Converted/Copied: {converted}, Skipped: {skipped}. Created: {', '.join(m3us)}"
+            "message": f"Done! Converted/Copied: {converted}, Skipped: {skipped}, Pruned: {pruned}. Created: {', '.join(m3us)}"
         })
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
