@@ -300,6 +300,15 @@ async def save_playlist(name: str, payload: PlaylistPayload):
         json.dump({"name": safe_name, "tracks": payload.tracks}, f, indent=2)
     return {"status": "saved", "name": safe_name}
 
+@app.delete("/api/playlist/{name}")
+async def delete_playlist(name: str):
+    safe_name = "".join(c for c in name if c.isalnum() or c in " _-").strip()
+    if not safe_name:
+        raise HTTPException(status_code=400, detail="Invalid playlist name")
+    path = os.path.join(PLAYLISTS_DIR, f"{safe_name}.json")
+    if os.path.exists(path):
+        os.remove(path)
+    return {"status": "deleted", "name": safe_name}
 
 @app.get("/api/sync/stream")
 async def sync_stream(
@@ -555,6 +564,8 @@ HTML_UI = """<!DOCTYPE html>
       <select id="plSelect" style="flex:1" onchange="loadPlaylist()"></select>
       <button class="sec" onclick="newPlaylist()">New</button>
       <button class="ok" onclick="savePlaylist()">Save</button>
+      <button class="sec" onclick="clearPlaylist()">Clear</button>
+      <button style="background:#dc2626;" onclick="deletePlaylist()">Delete</button>
     </div>
     <div class="list" id="plList"></div>
     <div class="nav-footer">
@@ -841,6 +852,30 @@ async function savePlaylist() {
   updateCounters();
   log(`Saved "${name}" (${currentTracks.length} tracks).`);
 }
+
+function clearPlaylist() {
+  if (!currentTracks.length) return;
+  if (!confirm("Remove all tracks from the current playlist view? (Click Save to keep it empty.)")) return;
+  currentTracks = [];
+  renderPlaylist();
+}
+
+async function deletePlaylist() {
+  const name = document.getElementById("plSelect").value;
+  if (!name) return alert("No playlist selected to delete.");
+  if (!confirm(`Permanently delete playlist "${name}"?`)) return;
+
+  const res = await fetch(`/api/playlist/${encodeURIComponent(name)}`, {
+    method: "DELETE"
+  });
+  if (!res.ok) return alert("Failed to delete playlist.");
+
+  currentTracks = [];
+  renderPlaylist();
+  await init();
+  log(`Deleted playlist "${name}".`);
+}
+
 
 async function startSync() {
   const playlist = document.getElementById("plSelect").value;
