@@ -310,6 +310,106 @@ async def delete_playlist(name: str):
         os.remove(path)
     return {"status": "deleted", "name": safe_name}
 
+@app.get("/api/sync/review")
+async def sync_review(
+    playlist: str,
+    card: str,
+    format: str = "aac",
+    prune: bool = False,
+    split_playlists: bool = True,
+    shared_music: bool = False
+):
+    pl_path = os.path.join(PLAYLISTS_DIR, f"{playlist}.json")
+    card_root = os.path.join(SDCARD_BASE, card)
+
+    if not os.path.exists(pl_path) or not os.path.isdir(card_root):
+        raise HTTPException(status_code=404, detail="Playlist or SD card not found")
+
+    with open(pl_path, "r", encoding="utf-8") as f:
+        tracks = json.load(f).get("tracks", [])
+
+    dest_folder = os.path.join(card_root, "music" if shared_music else playlist)
+    m3u_folder = os.path.join(card_root, "playlist" if shared_music else playlist)
+
+    # Batch-fetch Navidrome song titles if any Navidrome tracks exist
+    nd_songs = {}
+    if any(t.startswith("navidrome:") for t in tracks) and NAVIDROME_URL and NAVIDROME_USER:
+        try:
+            for item in await scan_navidrome_library():
+                nd_songs[item["path"]] = item["title"]
+        except Exception:
+            pass
+
+    target_filenames = []
+    to_convert = 0
+    to_skip = 0
+    missing = 0
+
+    for rel_track in tracks:
+        is_navidrome = rel_track.startswith("navidrome:")
+        if is_navidrome:
+            raw_id_ext = rel_track.split(":", 1)[1]
+            song_id = Path(raw_id_ext).stem
+            src_ext = Path(raw_id_ext).suffix.lower() or ".flac"
+            title = nd_songs.get(rel_track)
+            if not title:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    r = await client.get(
+                        f"{NAVIDROME_URL}/rest/getSong.view",
+                        params=navidrome_params({"id": song_id}),
+                    )
+                    title = r.json().get("subsonic-response", {}).get("song", {}).get("title", song_id)
+            safe_title = sanitize_filename(title)
+            out_filename = f"{safe_title}{src_ext}" if format == "copy" else f"{safe_title}{'.m4a' if format == 'aac' else '.mp3'}"
+        else:
+            src_file = os.path.join(MUSIC_DIR, rel_track)
+            if not os.path.exists(src_file):
+                missing += 1
+                continue
+            if format == "copy":
+                out_filename = f"{Path(src_file).stem}{Path(src_file).suffix.lower()}"
+            else:
+                meta = await asyncio.to_thread(extract_metadata, src_file, rel_track)
+                safe_title = sanitize_filename(meta["title"])
+                out_filename = f"{safe_title}{'.m4a' if format == 'aac' else '.mp3'}"
+
+        target_filenames.append(out_filename)
+        if os.path.exists(os.path.join(dest_folder, out_filename)):
+            to_skip += 1
+        else:
+            to_convert += 1
+
+    to_prune = []
+    if prune and os.path.isdir(dest_folder):
+        keep_set = set(target_filenames)
+        for existing in sorted(os.listdir(dest_folder)):
+            existing_path = os.path.join(dest_folder, existing)
+            if os.path.isfile(existing_path) and (
+                existing.startswith(".tmp_") or (Path(existing).suffix.lower() in MEDIA_EXTS and existing not in keep_set)
+            ):
+                to_prune.append(existing)
+
+    total_m3u = len(target_filenames)
+    if total_m3u == 0:
+        m3u_files = []
+    elif not split_playlists or total_m3u <= 500:
+        m3u_files = [f"{playlist}.m3u"]
+    else:
+        parts = (total_m3u + 499) // 500
+        m3u_files = [f"{playlist}_{i}.m3u" for i in range(1, parts + 1)]
+
+    return {
+        "to_convert": to_convert,
+        "to_skip": to_skip,
+        "missing": missing,
+        "to_prune": len(to_prune),
+        "prune_files": to_prune,
+        "m3u_files": m3u_files,
+        "dest_folder": dest_folder,
+        "m3u_folder": m3u_folder,
+    }
+
+
 @app.get("/api/sync/stream")
 async def sync_stream(
     playlist: str,
@@ -619,9 +719,10 @@ HTML_UI = """<!DOCTYPE html>
       Use relative paths in .m3u (..\music\filename)
     </label>
 
-
-
-    <button id="syncBtn" onclick="startSync()" style="padding:10px; margin-top:4px;">Sync & Build Windows .m3u</button>
+    <div class="row" style="margin-top:4px; margin-bottom:0;">
+      <button id="reviewBtn" class="sec" onclick="reviewSync()" style="flex:1; padding:10px;">Review</button>
+      <button id="syncBtn" onclick="startSync()" style="flex:2; padding:10px;">Sync & Build Windows .m3u</button>
+    </div>
     <div class="bar-wrap"><div class="bar" id="progBar"></div></div>
     <div class="log" id="logBox">Ready.</div>
 
@@ -874,6 +975,45 @@ async function deletePlaylist() {
   renderPlaylist();
   await init();
   log(`Deleted playlist "${name}".`);
+}
+
+async function reviewSync() {
+  const playlist = document.getElementById("plSelect").value;
+  const card = document.getElementById("cardSelect").value;
+  const format = document.getElementById("fmtSelect").value;
+  const prune = document.getElementById("pruneCheck").checked;
+  const split_playlists = document.getElementById("splitCheck").checked;
+  const shared_music = document.getElementById("sharedMusicCheck").checked;
+
+  if (!playlist || !card) return alert("Select both a playlist and an SD card.");
+  await savePlaylist();
+
+  const btn = document.getElementById("reviewBtn");
+  btn.disabled = true;
+  document.getElementById("progBar").style.width = "0%";
+  document.getElementById("logBox").textContent = "Running dry-run review...";
+
+  try {
+    const params = new URLSearchParams({ playlist, card, format, prune, split_playlists, shared_music });
+    const res = await fetch(`/api/sync/review?${params.toString()}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: "Review failed" }));
+      log("❌ " + err.detail);
+      return;
+    }
+    const d = await res.json();
+    log(`📋 Dry-Run Review for "${playlist}" on "${card}":`);
+    log(`• Converted / Copied: ${d.to_convert}`);
+    log(`• Skipped (already on SD): ${d.to_skip}`);
+    if (d.missing > 0) log(`• Missing source files: ${d.missing}`);
+    log(`• Pruned: ${d.to_prune}`);
+    log(`• Playlists to create: ${d.m3u_files.length ? d.m3u_files.join(", ") : "None"}`);
+    if (d.prune_files.length) {
+      log(`• Files that will be pruned: ${d.prune_files.join(", ")}`);
+    }
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 
