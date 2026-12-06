@@ -367,11 +367,11 @@ async def sync_review(
             if not os.path.exists(src_file):
                 missing += 1
                 continue
+            meta = await asyncio.to_thread(extract_metadata, src_file, rel_track)
+            safe_title = sanitize_filename(meta["title"])
             if format == "copy":
-                out_filename = f"{Path(src_file).stem}{Path(src_file).suffix.lower()}"
+                out_filename = f"{safe_title}{Path(src_file).suffix.lower()}"
             else:
-                meta = await asyncio.to_thread(extract_metadata, src_file, rel_track)
-                safe_title = sanitize_filename(meta["title"])
                 ext_map = {"aac": ".m4a", "mp3": ".mp3", "flac": ".flac"}
                 out_filename = f"{safe_title}{ext_map.get(format, '.mp3')}"
 
@@ -486,10 +486,10 @@ async def sync_stream(
                 if not os.path.exists(src_file):
                     yield sse({"type": "progress", "current": idx, "total": total, "message": f"Missing: {rel_track}"})
                     continue
-                base_stem = Path(src_file).stem
+                meta = await asyncio.to_thread(extract_metadata, src_file, rel_track)
+                base_stem = sanitize_filename(meta["title"])
                 src_ext = Path(src_file).suffix.lower()
                 src_input = src_file
-
             if format == "copy":
                 out_filename = f"{base_stem}{src_ext}"
                 out_file = os.path.join(dest_folder, out_filename)
