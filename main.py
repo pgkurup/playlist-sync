@@ -360,7 +360,8 @@ async def sync_review(
                     )
                     title = r.json().get("subsonic-response", {}).get("song", {}).get("title", song_id)
             safe_title = sanitize_filename(title)
-            out_filename = f"{safe_title}{src_ext}" if format == "copy" else f"{safe_title}{'.m4a' if format == 'aac' else '.mp3'}"
+            ext_map = {"aac": ".m4a", "mp3": ".mp3", "flac": ".flac"}
+            out_filename = f"{safe_title}{src_ext}" if format == "copy" else f"{safe_title}{ext_map.get(format, '.mp3')}"
         else:
             src_file = os.path.join(MUSIC_DIR, rel_track)
             if not os.path.exists(src_file):
@@ -371,7 +372,8 @@ async def sync_review(
             else:
                 meta = await asyncio.to_thread(extract_metadata, src_file, rel_track)
                 safe_title = sanitize_filename(meta["title"])
-                out_filename = f"{safe_title}{'.m4a' if format == 'aac' else '.mp3'}"
+                ext_map = {"aac": ".m4a", "mp3": ".mp3", "flac": ".flac"}
+                out_filename = f"{safe_title}{ext_map.get(format, '.mp3')}"
 
         target_filenames.append(out_filename)
         if os.path.exists(os.path.join(dest_folder, out_filename)):
@@ -506,11 +508,13 @@ async def sync_stream(
                         await asyncio.to_thread(shutil.copy2, src_file, out_file)
                     converted += 1
                     yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Copied: {out_filename}"})
+            
             else:
                 if not is_navidrome:
                     meta = extract_metadata(src_file, rel_track)
                 safe_title = sanitize_filename(meta["title"])
-                out_ext = ".m4a" if format == "aac" else ".mp3"
+                ext_map = {"aac": ".m4a", "mp3": ".mp3", "flac": ".flac"}
+                out_ext = ext_map.get(format, ".mp3")
                 out_filename = f"{safe_title}{out_ext}"
                 out_file = os.path.join(dest_folder, out_filename)
                 temp_file = os.path.join(dest_folder, f".tmp_{safe_title}{out_ext}")
@@ -520,22 +524,33 @@ async def sync_stream(
                     yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Skipped: {out_filename}"})
                 else:
                     yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Converting: {out_filename}..."})
-                    cmd = [
-                        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                        "-i", src_input, "-vn", "-map_metadata", "-1",
-                    ]
-                    if format == "aac":
-                        cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-ar", sample_rate, "-b:a", bitrate, "-movflags", "+faststart"]
+                    if format == "flac":
+                        cmd = [
+                            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                            "-i", src_input,
+                            "-map", "0",
+                            "-map_metadata", "0",
+                            "-c:a", "flac",
+                            "-c:v", "copy",
+                            temp_file,
+                        ]
                     else:
-                        cmd += ["-c:a", "libmp3lame", "-ar", sample_rate, "-b:a", bitrate, "-id3v2_version", "3"]
+                        cmd = [
+                            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                            "-i", src_input, "-vn", "-map_metadata", "-1",
+                        ]
+                        if format == "aac":
+                            cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-ar", sample_rate, "-b:a", bitrate, "-movflags", "+faststart"]
+                        else:
+                            cmd += ["-c:a", "libmp3lame", "-ar", sample_rate, "-b:a", bitrate, "-id3v2_version", "3"]
 
-                    cmd += [
-                        "-metadata", f"title={meta['title']}",
-                        "-metadata", f"artist={meta['artist']}",
-                        "-metadata", f"album={meta['album']}",
-                        "-metadata", f"genre={meta['genre']}",
-                        temp_file,
-                    ]
+                        cmd += [
+                            "-metadata", f"title={meta['title']}",
+                            "-metadata", f"artist={meta['artist']}",
+                            "-metadata", f"album={meta['album']}",
+                            "-metadata", f"genre={meta['genre']}",
+                            temp_file,
+                        ]
 
                     proc = await asyncio.create_subprocess_exec(
                         *cmd,
@@ -689,6 +704,7 @@ HTML_UI = """<!DOCTYPE html>
       <select id="fmtSelect" style="flex:1">
         <option value="mp3">MP3 (LAME)</option>
         <option value="aac" selected>AAC (.m4a)</option>
+        <option value="flac">FLAC (.flac)</option>
         <option value="copy">Direct Copy</option>
       </select>
       <select id="bitSelect">
