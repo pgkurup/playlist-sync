@@ -329,7 +329,7 @@ async def sync_review(
         tracks = json.load(f).get("tracks", [])
 
     dest_folder = os.path.join(card_root, "music" if shared_music else playlist)
-    m3u_folder = os.path.join(card_root, "playlist" if shared_music else playlist)
+    m3u_folder = os.path.join(card_root, "playlist")
 
     # Batch-fetch Navidrome song titles if any Navidrome tracks exist
     nd_songs = {}
@@ -432,14 +432,14 @@ async def sync_stream(
         tracks = json.load(f).get("tracks", [])
 
     async def event_generator():
+        m3u_folder = os.path.join(card_root, "playlist")
         if shared_music:
             music_folder_name = "music"
             dest_folder = os.path.join(card_root, "music")
-            m3u_folder = os.path.join(card_root, "playlist")
         else:
             music_folder_name = playlist
             dest_folder = os.path.join(card_root, playlist)
-            m3u_folder = dest_folder
+
 
         os.makedirs(dest_folder, exist_ok=True)
         os.makedirs(m3u_folder, exist_ok=True)
@@ -712,7 +712,7 @@ HTML_UI = """<!DOCTYPE html>
     </label>
     <label class="row" style="align-items:center; cursor:pointer; font-size:0.82rem; color:#d1d5db;"> 
       <input type="checkbox" id="sharedMusicCheck" style="width:auto; margin:0;">
-      Put all songs in shared "music" folder & playlists in "playlist" folder
+      Put all songs in shared "music" folder (otherwise uses playlist name folder)
     </label>
     <label class="row" style="align-items:center; cursor:pointer; font-size:0.82rem; color:#d1d5db;">
       <input type="checkbox" id="relPathCheck" style="width:auto; margin:0;">
