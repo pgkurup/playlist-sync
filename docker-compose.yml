@@ -5,8 +5,12 @@ services:
     privileged: true
     ports:
       - "8000:8000"
+    environment:
+      - NAVIDROME_URL=http://raspberrybkp:4533
+      - NAVIDROME_USER=pranav
+      - NAVIDROME_PASS=pranav
     volumes:
-      - "/home/bazzite/Documents/am-downloader/AM-Lossless/Apple Music:/music:ro"
+      - "/home/bazzite/Documents/am-downloader-gui/data/downloads/playlists:/music:ro"
       - "${SD_MOUNT_PATH}:/sdcard/${DEV_NAME}:rw"
 #      - "/run/media/bazzite/disk:/sdcard/disk:rw"
 #      - "/home/bazzite/Documents/sdcard/disk:/sdcard/disk:rw"
@@ -16,5 +20,3 @@ services:
     user: "1000:1000"
     security_opt:
       - label=disable
-
-

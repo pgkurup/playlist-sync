@@ -10,6 +10,10 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 import mutagen
 import re
+import hashlib
+import secrets
+import urllib.parse
+import httpx
 
 app = FastAPI(title="SD Playlist Sync")
 
@@ -17,12 +21,105 @@ MUSIC_DIR = "/music"
 SDCARD_BASE = "/sdcard"
 PLAYLISTS_DIR = "/playlists"
 MEDIA_EXTS = {".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".wma", ".opus"}
+NAVIDROME_URL = os.getenv("NAVIDROME_URL", "").rstrip("/")
+NAVIDROME_USER = os.getenv("NAVIDROME_USER", "")
+NAVIDROME_PASS = os.getenv("NAVIDROME_PASS", "")
+
+
 
 os.makedirs(PLAYLISTS_DIR, exist_ok=True)
 
 
 class PlaylistPayload(BaseModel):
     tracks: List[str]
+
+
+def navidrome_params(extra: dict = None) -> dict:
+    salt = secrets.token_hex(6)
+    token = hashlib.md5(f"{NAVIDROME_PASS}{salt}".encode("utf-8")).hexdigest()
+    params = {
+        "u": NAVIDROME_USER,
+        "t": token,
+        "s": salt,
+        "v": "1.16.1",
+        "c": "sd-playlist-sync",
+        "f": "json",
+    }
+    if extra:
+        params.update(extra)
+    return params
+
+async def scan_navidrome_library() -> List[dict]:
+    if not NAVIDROME_URL or not NAVIDROME_USER:
+        raise HTTPException(status_code=400, detail="Navidrome URL/credentials not configured")
+
+    tracks = []
+    offset = 0
+    batch_size = 500
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        while True:
+            resp = await client.get(
+                f"{NAVIDROME_URL}/rest/search3.view",
+                params=navidrome_params({
+                    "query": "",
+                    "artistCount": 0,
+                    "albumCount": 0,
+                    "songCount": batch_size,
+                    "songOffset": offset,
+                }),
+            )
+            resp.raise_for_status()
+            sub = resp.json().get("subsonic-response", {})
+            if sub.get("status") != "ok":
+                err = sub.get("error", {}).get("message", "Navidrome auth/API error")
+                raise HTTPException(status_code=502, detail=err)
+
+            songs = sub.get("searchResult3", {}).get("song", [])
+            if not songs:
+                break
+
+            for s in songs:
+                # Prefix path with "navidrome:" so sync knows to stream from Navidrome
+                suffix = s.get("suffix", "flac")
+                tracks.append({
+                    "path": f"navidrome:{s['id']}.{suffix}",
+                    "title": s.get("title", "Unknown Title"),
+                    "artist": s.get("artist", "Unknown Artist"),
+                    "album": s.get("album", "Unknown Album"),
+                    "genre": s.get("genre", "Unknown Genre"),
+                    "duration": int(s.get("duration", 0)),
+                })
+
+            if len(songs) < batch_size:
+                break
+            offset += batch_size
+
+    tracks.sort(key=lambda x: (x["artist"].lower(), x["album"].lower(), x["title"].lower()))
+    return tracks
+
+async def get_navidrome_playlists() -> List[dict]:
+    if not NAVIDROME_URL or not NAVIDROME_USER:
+        return []
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(
+            f"{NAVIDROME_URL}/rest/getPlaylists.view",
+            params=navidrome_params(),
+        )
+        resp.raise_for_status()
+        sub = resp.json().get("subsonic-response", {})
+        if sub.get("status") != "ok":
+            return []
+        raw_pls = sub.get("playlists", {}).get("playlist", [])
+        return [
+            {
+                "id": p["id"],
+                "name": p.get("name", p["id"]),
+                "songCount": p.get("songCount", 0),
+            }
+            for p in raw_pls
+        ]
+
 
 
 def sanitize_filename(name: str) -> str:
@@ -133,16 +230,55 @@ async def serve_ui():
 
 
 @app.get("/api/init")
-async def api_init():
+async def api_init(source: str = "local"):
     playlists = [
         Path(f).stem for f in sorted(os.listdir(PLAYLISTS_DIR))
         if f.endswith(".json")
     ]
+    if source == "navidrome":
+        tracks = await scan_navidrome_library()
+        nd_playlists = await get_navidrome_playlists()
+    else:
+        tracks = await asyncio.to_thread(scan_library)
+        nd_playlists = []
+
     return {
-        "tracks": await asyncio.to_thread(scan_library),
+        "tracks": tracks,
         "playlists": playlists,
+        "navidrome_playlists": nd_playlists,
         "cards": get_mounted_cards(),
     }
+
+
+@app.get("/api/navidrome/playlist/{playlist_id}")
+async def get_navidrome_playlist_tracks(playlist_id: str):
+    if not NAVIDROME_URL or not NAVIDROME_USER:
+        raise HTTPException(status_code=400, detail="Navidrome not configured")
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.get(
+            f"{NAVIDROME_URL}/rest/getPlaylist.view",
+            params=navidrome_params({"id": playlist_id}),
+        )
+        resp.raise_for_status()
+        sub = resp.json().get("subsonic-response", {})
+        if sub.get("status") != "ok":
+            err = sub.get("error", {}).get("message", "Failed to load Navidrome playlist")
+            raise HTTPException(status_code=502, detail=err)
+
+        entries = sub.get("playlist", {}).get("entry", [])
+        tracks = []
+        for s in entries:
+            suffix = s.get("suffix", "flac")
+            tracks.append({
+                "path": f"navidrome:{s['id']}.{suffix}",
+                "title": s.get("title", "Unknown Title"),
+                "artist": s.get("artist", "Unknown Artist"),
+                "album": s.get("album", "Unknown Album"),
+                "genre": s.get("genre", "Unknown Genre"),
+                "duration": int(s.get("duration", 0)),
+            })
+        return {"id": playlist_id, "tracks": tracks}
 
 
 @app.get("/api/playlist/{name}")
@@ -211,13 +347,37 @@ async def sync_stream(
         yield sse({"type": "start", "total": total, "message": f"Starting sync of {total} tracks to {card}..."})
 
         for idx, rel_track in enumerate(tracks, start=1):
-            src_file = os.path.join(MUSIC_DIR, rel_track)
-            if not os.path.exists(src_file):
-                yield sse({"type": "progress", "current": idx, "total": total, "message": f"Missing: {rel_track}"})
-                continue
+            is_navidrome = rel_track.startswith("navidrome:")
 
-            base_stem = Path(src_file).stem
-            src_ext = Path(src_file).suffix.lower()
+            if is_navidrome:
+                # Format: navidrome:<song_id>.<ext>
+                raw_id_ext = rel_track.split(":", 1)[1]
+                song_id = Path(raw_id_ext).stem
+                src_ext = Path(raw_id_ext).suffix.lower() or ".flac"
+                # Look up track metadata from Navidrome getSong.view
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    r = await client.get(
+                        f"{NAVIDROME_URL}/rest/getSong.view",
+                        params=navidrome_params({"id": song_id}),
+                    )
+                    song_data = r.json().get("subsonic-response", {}).get("song", {})
+                meta = {
+                    "title": song_data.get("title", song_id),
+                    "artist": song_data.get("artist", "Unknown Artist"),
+                    "album": song_data.get("album", "Unknown Album"),
+                    "genre": song_data.get("genre", "Unknown Genre"),
+                }
+                base_stem = sanitize_filename(meta["title"])
+                stream_qs = urllib.parse.urlencode(navidrome_params({"id": song_id, "format": "raw"}))
+                src_input = f"{NAVIDROME_URL}/rest/stream.view?{stream_qs}"
+            else:
+                src_file = os.path.join(MUSIC_DIR, rel_track)
+                if not os.path.exists(src_file):
+                    yield sse({"type": "progress", "current": idx, "total": total, "message": f"Missing: {rel_track}"})
+                    continue
+                base_stem = Path(src_file).stem
+                src_ext = Path(src_file).suffix.lower()
+                src_input = src_file
 
             if format == "copy":
                 out_filename = f"{base_stem}{src_ext}"
@@ -226,11 +386,20 @@ async def sync_stream(
                     skipped += 1
                     yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Skipped: {out_filename}"})
                 else:
-                    await asyncio.to_thread(shutil.copy2, src_file, out_file)
+                    if is_navidrome:
+                        async with httpx.AsyncClient(timeout=60.0) as client:
+                            async with client.stream("GET", src_input) as resp:
+                                resp.raise_for_status()
+                                with open(out_file, "wb") as f:
+                                    async for chunk in resp.aiter_bytes():
+                                        f.write(chunk)
+                    else:
+                        await asyncio.to_thread(shutil.copy2, src_file, out_file)
                     converted += 1
                     yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Copied: {out_filename}"})
             else:
-                meta = extract_metadata(src_file, rel_track)
+                if not is_navidrome:
+                    meta = extract_metadata(src_file, rel_track)
                 safe_title = sanitize_filename(meta["title"])
                 out_ext = ".m4a" if format == "aac" else ".mp3"
                 out_filename = f"{safe_title}{out_ext}"
@@ -244,7 +413,7 @@ async def sync_stream(
                     yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Converting: {out_filename}..."})
                     cmd = [
                         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                        "-i", src_file, "-vn", "-map_metadata", "-1",
+                        "-i", src_input, "-vn", "-map_metadata", "-1",
                     ]
                     if format == "aac":
                         cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-ar", sample_rate, "-b:a", bitrate, "-movflags", "+faststart"]
@@ -274,7 +443,6 @@ async def sync_stream(
                         err_msg = stderr.decode().strip() or "Unknown FFmpeg error"
                         yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Failed: {out_filename} ({err_msg})"})
                         continue
-
 
             synced_filenames.append(out_filename)
         pruned = 0
@@ -358,9 +526,21 @@ HTML_UI = """<!DOCTYPE html>
   <div class="card active" id="tab0">
     <h2 id="libHeader">1. Music Library</h2>
     <div class="row">
+      <label class="sub" style="align-self:center;">Library:</label>
+      <select id="libSource" onchange="init()">
+        <option value="local" selected>Local Library</option>
+        <option value="navidrome">Navidrome</option>
+      </select>
       <input id="search" list="searchHistory" placeholder="Search title, artist, genre, path..." style="flex:1" oninput="renderLibrary()" onkeydown="if(event.key==='Enter') saveSearchTerm()">
       <datalist id="searchHistory"></datalist>
       <button class="sec" onclick="addFiltered()">+ Add Filtered</button>
+    </div>
+    <div class="row" id="ndPlaylistRow" style="display:none;">
+      <label class="sub" style="align-self:center;">Navidrome Playlist:</label>
+      <select id="ndPlSelect" style="flex:1" onchange="filterByNavidromePlaylist()">
+        <option value="">All Navidrome Songs</option>
+      </select>
+      <button class="ok" onclick="addNavidromePlaylist()">+ Add Entire Playlist</button>
     </div>
     <div class="list" id="libList"></div>
     <div class="nav-footer">
@@ -443,6 +623,8 @@ HTML_UI = """<!DOCTYPE html>
 
 <script>
 let library = [];
+let allLibraryTracks = [];
+let ndPlaylists = [];
 let currentTracks = [];
 let activeTab = 0;
 
@@ -497,10 +679,32 @@ function log(msg) {
 
 async function init() {
   loadSearchHistory();
-  const res = await fetch("/api/init");
+  const source = document.getElementById("libSource").value;
+  document.getElementById("libHeader").textContent = `1. Music Library (Loading...)`;
+
+  const res = await fetch(`/api/init?source=${encodeURIComponent(source)}`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Failed to load library" }));
+    document.getElementById("libHeader").textContent = `1. Music Library (Error)`;
+    return alert(err.detail);
+  }
   const data = await res.json();
+  allLibraryTracks = data.tracks;
   library = data.tracks;
+  ndPlaylists = data.navidrome_playlists || [];
+
+  const ndRow = document.getElementById("ndPlaylistRow");
+  const ndSel = document.getElementById("ndPlSelect");
+  if (source === "navidrome") {
+    ndRow.style.display = "flex";
+    ndSel.innerHTML = `<option value="">All Navidrome Songs (${allLibraryTracks.length})</option>` +
+      ndPlaylists.map(p => `<option value="${p.id}">${p.name} (${p.songCount})</option>`).join("");
+  } else {
+    ndRow.style.display = "none";
+    ndSel.innerHTML = "";
+  }
   document.getElementById("libHeader").textContent = `1. Music Library (${library.length})`;
+
 
   const plSel = document.getElementById("plSelect");
   const prev = plSel.value;
@@ -516,6 +720,7 @@ async function init() {
   if (plSel.value) await loadPlaylist();
   updateCounters();
 }
+
 
 function renderLibrary() {
   const q = document.getElementById("search").value.toLowerCase();
@@ -556,6 +761,36 @@ function addFiltered() {
   currentTracks = Array.from(new Set([...currentTracks, ...filtered])).sort((a, b) => a.localeCompare(b));
   renderPlaylist();
 }
+
+async function filterByNavidromePlaylist() {
+  const plId = document.getElementById("ndPlSelect").value;
+  if (!plId) {
+    library = allLibraryTracks;
+    document.getElementById("libHeader").textContent = `1. Music Library (${library.length})`;
+    renderLibrary();
+    return;
+  }
+  document.getElementById("libHeader").textContent = `1. Music Library (Loading playlist...)`;
+  const res = await fetch(`/api/navidrome/playlist/${encodeURIComponent(plId)}`);
+  if (!res.ok) return alert("Failed to load Navidrome playlist");
+  const data = await res.json();
+  library = data.tracks;
+  document.getElementById("libHeader").textContent = `1. Music Library (${library.length})`;
+  renderLibrary();
+}
+
+async function addNavidromePlaylist() {
+  const plId = document.getElementById("ndPlSelect").value;
+  if (!plId) return alert("Select a Navidrome playlist first!");
+  const res = await fetch(`/api/navidrome/playlist/${encodeURIComponent(plId)}`);
+  if (!res.ok) return alert("Failed to fetch Navidrome playlist");
+  const data = await res.json();
+  const paths = data.tracks.map(t => t.path);
+  currentTracks = Array.from(new Set([...currentTracks, ...paths])).sort((a, b) => a.localeCompare(b));
+  renderPlaylist();
+  alert(`Added ${paths.length} tracks from Navidrome playlist!`);
+}
+
 
 function removeTrack(idx) {
   currentTracks.splice(idx, 1);
