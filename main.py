@@ -431,6 +431,22 @@ async def sync_review(
         "dest_folder": dest_folder,
         "m3u_folder": m3u_folder,
     }
+ACTIVE_SYNC = {
+    "cancelled": False,
+    "proc": None,
+}
+
+
+@app.post("/api/sync/cancel")
+async def cancel_sync():
+    ACTIVE_SYNC["cancelled"] = True
+    proc = ACTIVE_SYNC.get("proc")
+    if proc and proc.returncode is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    return {"status": "cancelling"}
 
 
 @app.get("/api/sync/stream")
@@ -491,10 +507,13 @@ async def sync_stream(
             total = len(tracks)
             synced_filenames = []
             last_milestone = 0
-
+            ACTIVE_SYNC["cancelled"] = False
+            ACTIVE_SYNC["proc"] = None
             yield sse({"type": "start", "total": total, "message": f"Starting sync of {total} tracks to {card}..."})
 
             for idx, rel_track in enumerate(tracks, start=1):
+                if ACTIVE_SYNC["cancelled"]:
+                    break                
                 is_navidrome = rel_track.startswith("navidrome:")
 
                 if is_navidrome:
@@ -591,7 +610,13 @@ async def sync_stream(
                             stdout=asyncio.subprocess.DEVNULL,
                             stderr=asyncio.subprocess.PIPE
                         )
+                        ACTIVE_SYNC["proc"] = proc
                         _, stderr = await proc.communicate()
+                        ACTIVE_SYNC["proc"] = None
+                        if ACTIVE_SYNC["cancelled"]:
+                            if os.path.exists(temp_file):
+                                os.remove(temp_file)
+                            break
                         if proc.returncode == 0 and os.path.exists(temp_file):
                             os.replace(temp_file, out_file)
                             converted += 1
@@ -620,6 +645,22 @@ async def sync_stream(
                             failed=failed,
                         )
 
+            if ACTIVE_SYNC["cancelled"]:
+                await send_telegram_notification(
+                    playlist=playlist,
+                    card=card,
+                    success=False,
+                    converted=converted,
+                    skipped=skipped,
+                    pruned=pruned,
+                    failed=failed,
+                    error_msg="Cancelled by user",
+                )
+                yield sse({
+                    "type": "done",
+                    "message": f"🛑 Sync cancelled! Converted/Copied: {converted}, Skipped: {skipped}"
+                })
+                return
 
             if prune:
                 keep_set = set(synced_filenames)
@@ -815,6 +856,7 @@ HTML_UI = """<!DOCTYPE html>
     <div class="row" style="margin-top:4px; margin-bottom:0;">
       <button id="reviewBtn" class="sec" onclick="reviewSync()" style="flex:1; padding:10px;">Review</button>
       <button id="syncBtn" onclick="startSync()" style="flex:2; padding:10px;">Sync & Build Windows .m3u</button>
+      <button id="cancelBtn" onclick="cancelSync()" disabled style="flex:1; padding:10px; background:#dc2626;">Cancel</button>
     </div>
     <div class="bar-wrap"><div class="bar" id="progBar"></div></div>
     <div class="log" id="logBox">Ready.</div>
@@ -1129,6 +1171,14 @@ async function reviewSync() {
   }
 }
 
+let currentEventSource = null;
+
+async function cancelSync() {
+  const cancelBtn = document.getElementById("cancelBtn");
+  cancelBtn.disabled = true;
+  log("🛑 Cancelling sync...");
+  await fetch("/api/sync/cancel", { method: "POST" });
+}
 
 async function startSync() {
   const playlist = document.getElementById("plSelect").value;
@@ -1140,8 +1190,10 @@ async function startSync() {
   await savePlaylist();
 
   const btn = document.getElementById("syncBtn");
+  const cancelBtn = document.getElementById("cancelBtn");
   const bar = document.getElementById("progBar");
   btn.disabled = true;
+  cancelBtn.disabled = false;
   bar.style.width = "0%";
   document.getElementById("logBox").textContent = "Connecting to SSE stream...";
 
@@ -1155,6 +1207,7 @@ async function startSync() {
   });
 
   const es = new EventSource(`/api/sync/stream?${params.toString()}`);
+  currentEventSource = es;
 
   es.onmessage = (e) => {
     const data = JSON.parse(e.data);
@@ -1166,8 +1219,10 @@ async function startSync() {
       log(data.message);
     } else if (data.type === "done") {
       bar.style.width = "100%";
-      log("✅ " + data.message);
+      log(data.message);
       btn.disabled = false;
+      cancelBtn.disabled = true;
+      currentEventSource = null;
       es.close();
     }
   };
@@ -1175,6 +1230,8 @@ async function startSync() {
   es.onerror = () => {
     log("❌ SSE connection closed.");
     btn.disabled = false;
+    cancelBtn.disabled = true;
+    currentEventSource = null;
     es.close();
   };
 }
