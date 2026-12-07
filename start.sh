@@ -11,4 +11,4 @@ else
 fi
 
 echo "Using SD mount: $SD_MOUNT_PATH & $DEV_NAME"
-podman compose up -d --build
+podman compose down && podman compose up -d --build

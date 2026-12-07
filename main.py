@@ -313,6 +313,24 @@ async def delete_playlist(name: str):
         os.remove(path)
     return {"status": "deleted", "name": safe_name}
 
+CARD_CONFIG_FILE = ".playlist-sync.json"
+
+
+@app.get("/api/card/{card}/config")
+async def get_card_config(card: str):
+    card_root = os.path.join(SDCARD_BASE, card)
+    if not os.path.isdir(card_root):
+        raise HTTPException(status_code=404, detail="SD card not found")
+    cfg_path = os.path.join(card_root, CARD_CONFIG_FILE)
+    if not os.path.exists(cfg_path):
+        return {}
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
 @app.get("/api/sync/review")
 async def sync_review(
     playlist: str,
@@ -457,6 +475,18 @@ async def sync_stream(
 
             os.makedirs(dest_folder, exist_ok=True)
             os.makedirs(m3u_folder, exist_ok=True)
+            cfg_path = os.path.join(card_root, CARD_CONFIG_FILE)
+            with open(cfg_path, "w", encoding="utf-8") as cf:
+                json.dump({
+                    "format": format,
+                    "bitrate": bitrate,
+                    "sample_rate": sample_rate,
+                    "prune": prune,
+                    "split_playlists": split_playlists,
+                    "shared_music": shared_music,
+                    "relative_paths": relative_paths,
+                }, cf, indent=2)
+           
 
             total = len(tracks)
             synced_filenames = []
@@ -742,7 +772,7 @@ HTML_UI = """<!DOCTYPE html>
 
     <label class="sub">Target SD Card</label>
     <div class="row" style="margin-top:4px;">
-      <select id="cardSelect" style="flex:1"></select>
+      <select id="cardSelect" style="flex:1" onchange="loadCardConfig()"></select>
       <button class="sec" onclick="init()">↻</button>
     </div>
 
@@ -852,6 +882,25 @@ function log(msg) {
   box.scrollTop = box.scrollHeight;
 }
 
+async function loadCardConfig() {
+  const card = document.getElementById("cardSelect").value;
+  if (!card) return;
+  const res = await fetch(`/api/card/${encodeURIComponent(card)}/config`);
+  if (!res.ok) return;
+  const cfg = await res.json();
+  if (!Object.keys(cfg).length) return;
+
+  if (cfg.format) document.getElementById("fmtSelect").value = cfg.format;
+  if (cfg.bitrate) document.getElementById("bitSelect").value = cfg.bitrate;
+  if (cfg.sample_rate) document.getElementById("rateSelect").value = cfg.sample_rate;
+  if (typeof cfg.prune === "boolean") document.getElementById("pruneCheck").checked = cfg.prune;
+  if (typeof cfg.split_playlists === "boolean") document.getElementById("splitCheck").checked = cfg.split_playlists;
+  if (typeof cfg.shared_music === "boolean") document.getElementById("sharedMusicCheck").checked = cfg.shared_music;
+  if (typeof cfg.relative_paths === "boolean") document.getElementById("relPathCheck").checked = cfg.relative_paths;
+  log(`Loaded saved settings for "${card}".`);
+}
+
+
 async function init() {
   loadSearchHistory();
   const source = document.getElementById("libSource").value;
@@ -890,6 +939,7 @@ async function init() {
   cardSel.innerHTML = data.cards.length
     ? data.cards.map(c => `<option value="${c}">${c}</option>`).join("")
     : `<option value="">No SD card mounted</option>`;
+  await loadCardConfig();
 
   renderLibrary();
   if (plSel.value) await loadPlaylist();
