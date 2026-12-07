@@ -14,6 +14,9 @@ import hashlib
 import secrets
 import urllib.parse
 import httpx
+from notifier import send_telegram_notification, send_telegram_progress
+
+
 
 app = FastAPI(title="SD Playlist Sync")
 
@@ -434,168 +437,212 @@ async def sync_stream(
         tracks = json.load(f).get("tracks", [])
 
     async def event_generator():
-        m3u_folder = os.path.join(card_root, "playlist")
-        if shared_music:
-            music_folder_name = "music"
-            dest_folder = os.path.join(card_root, "music")
-        else:
-            music_folder_name = playlist
-            dest_folder = os.path.join(card_root, playlist)
-
-
-        os.makedirs(dest_folder, exist_ok=True)
-        os.makedirs(m3u_folder, exist_ok=True)
-
-
-        total = len(tracks)
-        synced_filenames = []
-        converted = 0
-        skipped = 0
-
         def sse(payload: dict) -> str:
             return f"data: {json.dumps(payload)}\n\n"
 
-        yield sse({"type": "start", "total": total, "message": f"Starting sync of {total} tracks to {card}..."})
-
-        for idx, rel_track in enumerate(tracks, start=1):
-            is_navidrome = rel_track.startswith("navidrome:")
-
-            if is_navidrome:
-                # Format: navidrome:<song_id>.<ext>
-                raw_id_ext = rel_track.split(":", 1)[1]
-                song_id = Path(raw_id_ext).stem
-                src_ext = Path(raw_id_ext).suffix.lower() or ".flac"
-                # Look up track metadata from Navidrome getSong.view
-                async with httpx.AsyncClient(timeout=15.0) as client:
-                    r = await client.get(
-                        f"{NAVIDROME_URL}/rest/getSong.view",
-                        params=navidrome_params({"id": song_id}),
-                    )
-                    song_data = r.json().get("subsonic-response", {}).get("song", {})
-                meta = {
-                    "title": song_data.get("title", song_id),
-                    "artist": song_data.get("artist", "Unknown Artist"),
-                    "album": song_data.get("album", "Unknown Album"),
-                    "genre": song_data.get("genre", "Unknown Genre"),
-                }
-                base_stem = sanitize_filename(meta["title"])
-                stream_qs = urllib.parse.urlencode(navidrome_params({"id": song_id, "format": "raw"}))
-                src_input = f"{NAVIDROME_URL}/rest/stream.view?{stream_qs}"
-            else:
-                src_file = os.path.join(MUSIC_DIR, rel_track)
-                if not os.path.exists(src_file):
-                    yield sse({"type": "progress", "current": idx, "total": total, "message": f"Missing: {rel_track}"})
-                    continue
-                meta = await asyncio.to_thread(extract_metadata, src_file, rel_track)
-                base_stem = sanitize_filename(meta["title"])
-                src_ext = Path(src_file).suffix.lower()
-                src_input = src_file
-            if format == "copy":
-                out_filename = f"{base_stem}{src_ext}"
-                out_file = os.path.join(dest_folder, out_filename)
-                if os.path.exists(out_file):
-                    skipped += 1
-                    yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Skipped: {out_filename}"})
-                else:
-                    if is_navidrome:
-                        async with httpx.AsyncClient(timeout=60.0) as client:
-                            async with client.stream("GET", src_input) as resp:
-                                resp.raise_for_status()
-                                with open(out_file, "wb") as f:
-                                    async for chunk in resp.aiter_bytes():
-                                        f.write(chunk)
-                    else:
-                        await asyncio.to_thread(shutil.copy2, src_file, out_file)
-                    converted += 1
-                    yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Copied: {out_filename}"})
-            
-            else:
-                if not is_navidrome:
-                    meta = extract_metadata(src_file, rel_track)
-                safe_title = sanitize_filename(meta["title"])
-                ext_map = {"aac": ".m4a", "mp3": ".mp3", "flac": ".flac"}
-                out_ext = ext_map.get(format, ".mp3")
-                out_filename = f"{safe_title}{out_ext}"
-                out_file = os.path.join(dest_folder, out_filename)
-                temp_file = os.path.join(dest_folder, f".tmp_{safe_title}{out_ext}")
-
-                if os.path.exists(out_file):
-                    skipped += 1
-                    yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Skipped: {out_filename}"})
-                else:
-                    yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Converting: {out_filename}..."})
-                    if format == "flac":
-                        cmd = [
-                            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                            "-i", src_input,
-                            "-map", "0",
-                            "-map_metadata", "0",
-                            "-c:a", "flac",
-                            "-c:v", "copy",
-                            temp_file,
-                        ]
-                    else:
-                        cmd = [
-                            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                            "-i", src_input, "-vn", "-map_metadata", "-1",
-                        ]
-                        if format == "aac":
-                            cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-ar", sample_rate, "-b:a", bitrate, "-movflags", "+faststart"]
-                        else:
-                            cmd += ["-c:a", "libmp3lame", "-ar", sample_rate, "-b:a", bitrate, "-id3v2_version", "3"]
-
-                        cmd += [
-                            "-metadata", f"title={meta['title']}",
-                            "-metadata", f"artist={meta['artist']}",
-                            "-metadata", f"album={meta['album']}",
-                            "-metadata", f"genre={meta['genre']}",
-                            temp_file,
-                        ]
-
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd,
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.PIPE
-                    )
-                    _, stderr = await proc.communicate()
-                    if proc.returncode == 0 and os.path.exists(temp_file):
-                        os.replace(temp_file, out_file)
-                        converted += 1
-                    else:
-                        if os.path.exists(temp_file):
-                            os.remove(temp_file)
-                        err_msg = stderr.decode().strip() or "Unknown FFmpeg error"
-                        yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Failed: {out_filename} ({err_msg})"})
-                        continue
-
-            synced_filenames.append(out_filename)
+        converted = 0
+        skipped = 0
         pruned = 0
-        if prune:
-            keep_set = set(synced_filenames)
-            for existing in os.listdir(dest_folder):
-                existing_path = os.path.join(dest_folder, existing)
-                if not os.path.isfile(existing_path):
-                    continue
-                if existing.startswith(".tmp_") or (
-                    Path(existing).suffix.lower() in MEDIA_EXTS and existing not in keep_set
-                ):
-                    await asyncio.to_thread(os.remove, existing_path)
-                    pruned += 1
-                    yield sse({"type": "progress", "current": total, "total": total, "message": f"Pruned orphan: {existing}"})
+        failed = 0
+        m3us = []
 
-        m3us = await asyncio.to_thread(
-            write_windows_playlists,
-            m3u_folder,
-            playlist,
-            music_folder_name,
-            synced_filenames,
-            split_playlists,
-            relative_paths
-        )
-        yield sse({
-            "type": "done",
-            "message": f"Done! Converted/Copied: {converted}, Skipped: {skipped}, Pruned: {pruned}. Created: {', '.join(m3us)}"
-        })
+        try:
+            m3u_folder = os.path.join(card_root, "playlist")
+            if shared_music:
+                music_folder_name = "music"
+                dest_folder = os.path.join(card_root, "music")
+            else:
+                music_folder_name = playlist
+                dest_folder = os.path.join(card_root, playlist)
+
+            os.makedirs(dest_folder, exist_ok=True)
+            os.makedirs(m3u_folder, exist_ok=True)
+
+            total = len(tracks)
+            synced_filenames = []
+            last_milestone = 0
+
+            yield sse({"type": "start", "total": total, "message": f"Starting sync of {total} tracks to {card}..."})
+
+            for idx, rel_track in enumerate(tracks, start=1):
+                is_navidrome = rel_track.startswith("navidrome:")
+
+                if is_navidrome:
+                    raw_id_ext = rel_track.split(":", 1)[1]
+                    song_id = Path(raw_id_ext).stem
+                    src_ext = Path(raw_id_ext).suffix.lower() or ".flac"
+                    async with httpx.AsyncClient(timeout=15.0) as client:
+                        r = await client.get(
+                            f"{NAVIDROME_URL}/rest/getSong.view",
+                            params=navidrome_params({"id": song_id}),
+                        )
+                        song_data = r.json().get("subsonic-response", {}).get("song", {})
+                    meta = {
+                        "title": song_data.get("title", song_id),
+                        "artist": song_data.get("artist", "Unknown Artist"),
+                        "album": song_data.get("album", "Unknown Album"),
+                        "genre": song_data.get("genre", "Unknown Genre"),
+                    }
+                    base_stem = sanitize_filename(meta["title"])
+                    stream_qs = urllib.parse.urlencode(navidrome_params({"id": song_id, "format": "raw"}))
+                    src_input = f"{NAVIDROME_URL}/rest/stream.view?{stream_qs}"
+                else:
+                    src_file = os.path.join(MUSIC_DIR, rel_track)
+                    if not os.path.exists(src_file):
+                        failed += 1
+                        yield sse({"type": "progress", "current": idx, "total": total, "message": f"Missing: {rel_track}"})
+                        continue
+                    meta = await asyncio.to_thread(extract_metadata, src_file, rel_track)
+                    base_stem = sanitize_filename(meta["title"])
+                    src_ext = Path(src_file).suffix.lower()
+                    src_input = src_file
+
+                if format == "copy":
+                    out_filename = f"{base_stem}{src_ext}"
+                    out_file = os.path.join(dest_folder, out_filename)
+                    if os.path.exists(out_file):
+                        skipped += 1
+                        yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Skipped: {out_filename}"})
+                    else:
+                        if is_navidrome:
+                            async with httpx.AsyncClient(timeout=60.0) as client:
+                                async with client.stream("GET", src_input) as resp:
+                                    resp.raise_for_status()
+                                    with open(out_file, "wb") as f:
+                                        async for chunk in resp.aiter_bytes():
+                                            f.write(chunk)
+                        else:
+                            await asyncio.to_thread(shutil.copy2, src_file, out_file)
+                        converted += 1
+                        yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Copied: {out_filename}"})
+                else:
+                    safe_title = sanitize_filename(meta["title"])
+                    ext_map = {"aac": ".m4a", "mp3": ".mp3", "flac": ".flac"}
+                    out_ext = ext_map.get(format, ".mp3")
+                    out_filename = f"{safe_title}{out_ext}"
+                    out_file = os.path.join(dest_folder, out_filename)
+                    temp_file = os.path.join(dest_folder, f".tmp_{safe_title}{out_ext}")
+
+                    if os.path.exists(out_file):
+                        skipped += 1
+                        yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Skipped: {out_filename}"})
+                    else:
+                        yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Converting: {out_filename}..."})
+                        if format == "flac":
+                            cmd = [
+                                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                                "-i", src_input,
+                                "-map", "0",
+                                "-map_metadata", "0",
+                                "-c:a", "flac",
+                                "-c:v", "copy",
+                                temp_file,
+                            ]
+                        else:
+                            cmd = [
+                                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                                "-i", src_input, "-vn", "-map_metadata", "-1",
+                            ]
+                            if format == "aac":
+                                cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-ar", sample_rate, "-b:a", bitrate, "-movflags", "+faststart"]
+                            else:
+                                cmd += ["-c:a", "libmp3lame", "-ar", sample_rate, "-b:a", bitrate, "-id3v2_version", "3"]
+
+                            cmd += [
+                                "-metadata", f"title={meta['title']}",
+                                "-metadata", f"artist={meta['artist']}",
+                                "-metadata", f"album={meta['album']}",
+                                "-metadata", f"genre={meta['genre']}",
+                                temp_file,
+                            ]
+
+                        proc = await asyncio.create_subprocess_exec(
+                            *cmd,
+                            stdout=asyncio.subprocess.DEVNULL,
+                            stderr=asyncio.subprocess.PIPE
+                        )
+                        _, stderr = await proc.communicate()
+                        if proc.returncode == 0 and os.path.exists(temp_file):
+                            os.replace(temp_file, out_file)
+                            converted += 1
+                        else:
+                            if os.path.exists(temp_file):
+                                os.remove(temp_file)
+                            failed += 1
+                            err_msg = stderr.decode().strip() or "Unknown FFmpeg error"
+                            yield sse({"type": "progress", "current": idx, "total": total, "message": f"[{idx}/{total}] Failed: {out_filename} ({err_msg})"})
+                            continue
+
+                synced_filenames.append(out_filename)
+
+                if total > 0:
+                    milestone = ((idx * 100) // total // 10) * 10
+                    if 10 <= milestone < 100 and milestone > last_milestone:
+                        last_milestone = milestone
+                        await send_telegram_progress(
+                            playlist=playlist,
+                            card=card,
+                            percent=milestone,
+                            current=idx,
+                            total=total,
+                            converted=converted,
+                            skipped=skipped,
+                            failed=failed,
+                        )
+
+
+            if prune:
+                keep_set = set(synced_filenames)
+                for existing in os.listdir(dest_folder):
+                    existing_path = os.path.join(dest_folder, existing)
+                    if not os.path.isfile(existing_path):
+                        continue
+                    if existing.startswith(".tmp_") or (
+                        Path(existing).suffix.lower() in MEDIA_EXTS and existing not in keep_set
+                    ):
+                        await asyncio.to_thread(os.remove, existing_path)
+                        pruned += 1
+                        yield sse({"type": "progress", "current": total, "total": total, "message": f"Pruned orphan: {existing}"})
+
+            m3us = await asyncio.to_thread(
+                write_windows_playlists,
+                m3u_folder,
+                playlist,
+                music_folder_name,
+                synced_filenames,
+                split_playlists,
+                relative_paths
+            )
+
+            await send_telegram_notification(
+                playlist=playlist,
+                card=card,
+                success=(failed == 0),
+                converted=converted,
+                skipped=skipped,
+                pruned=pruned,
+                failed=failed,
+                m3u_files=m3us,
+                error_msg=f"{failed} track(s) failed during sync" if failed > 0 else "",
+            )
+
+            yield sse({
+                "type": "done",
+                "message": f"Done! Converted/Copied: {converted}, Skipped: {skipped}, Pruned: {pruned}, Failed: {failed}. Created: {', '.join(m3us)}"
+            })
+
+        except Exception as exc:
+            await send_telegram_notification(
+                playlist=playlist,
+                card=card,
+                success=False,
+                converted=converted,
+                skipped=skipped,
+                pruned=pruned,
+                failed=failed,
+                error_msg=str(exc),
+            )
+            yield sse({"type": "done", "message": f"❌ Sync aborted with error: {exc}"})
 
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")

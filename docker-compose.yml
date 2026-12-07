@@ -5,10 +5,8 @@ services:
     privileged: true
     ports:
       - "8000:8000"
-    environment:
-      - NAVIDROME_URL=http://raspberrybkp:4533
-      - NAVIDROME_USER=pranav
-      - NAVIDROME_PASS=pranav
+    env_file:
+      - .env
     volumes:
       - "/home/bazzite/Documents/am-downloader-gui/data/downloads/playlists:/music:ro"
       - "${SD_MOUNT_PATH}:/sdcard/${DEV_NAME}:rw"
